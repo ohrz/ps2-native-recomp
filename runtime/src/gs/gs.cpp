@@ -3,6 +3,7 @@
 #include "gif.hpp"
 #include "queue.hpp"
 #include "raster.hpp"
+#include "tap.hpp"
 #include "../hw.hpp"
 #ifdef PS2_GPU
 #include "gpu/gpu.hpp"
@@ -513,6 +514,7 @@ void init() {
     if (built) return;
     build_tables();
     built = true;
+    tap::attach_from_environment();  // PS2_GS_DUMP=<file>: write the GS input stream (tap.hpp, docs/gs-dump.md)
 #ifdef PS2_GPU
     const char *backend = std::getenv("PS2_GS");
     const gpu::Mode wanted = !backend || std::strcmp(backend, "gpu") == 0 ? gpu::Mode::primary : std::strcmp(backend, "both") == 0 ? gpu::Mode::mirror : gpu::Mode::off;
@@ -526,6 +528,7 @@ void render_reset() {
     g_transfer_stale = false;
 #endif
     init();
+    if (tap::Backend *b = tap::backend()) b->reset(tap::Reset::gs);
     std::memset(&g_state, 0, sizeof g_state);
     std::memset(g_memory, 0, sizeof g_memory);
     ++g_setup_generation;
@@ -537,6 +540,7 @@ void render_reset() {
 // A reset through CSR clears the drawing environment, not just the vertex queue,
 // as PCSX2 does: Downhill Domination's movie player leaves SCANMSK set for it.
 void soft_reset() {
+    if (tap::Backend *b = tap::backend()) b->reset(tap::Reset::soft);
     std::uint32_t clut[512];
     std::memcpy(clut, g_state.clut, sizeof clut);
     std::memset(&g_state, 0, sizeof g_state);
@@ -784,6 +788,7 @@ static const char *const g_gsseq = std::getenv("PS2_TRACE_GSSEQ");
 
 void write(std::uint32_t reg, std::uint64_t value) {
     State &s = g_state;
+    if (tap::g_registers) [[unlikely]] tap::backend()->reg(reg, value);
     ++g_writes[reg & 127u];
     constexpr std::uint64_t kVertexRegs = (1ull << 0x01) | (1ull << 0x02) | (1ull << 0x03) | (1ull << 0x04) | (1ull << 0x05) | (1ull << 0x0A) | (1ull << 0x0C) | (1ull << 0x0D);
     if (reg >= 64 || !((kVertexRegs >> reg) & 1u)) ++g_setup_generation;
@@ -934,7 +939,7 @@ static void write_packed_generic(std::uint32_t reg, const Reg128 &q);
 // in g_writes (statistics) and does not change g_setup_generation for these registers, as write() does. The rest, and everything while
 // PS2_TRACE_GSSEQ prints the writes, goes the old way.
 void write_packed(std::uint32_t reg, const Reg128 &q) {
-    if (g_gsseq) [[unlikely]] {
+    if (g_gsseq || tap::g_registers) [[unlikely]] {  // the generic path sends each register write to the tap backend
         write_packed_generic(reg, q);
         return;
     }
@@ -1010,9 +1015,22 @@ static void write_packed_generic(std::uint32_t reg, const Reg128 &q) {
     case 0xF: break;
     default: write(reg, q.d[0]); break;
     }
+    // RGBAQ, ST, UV and FOG change the state without write(): their register values go to the tap backend here
+    if (tap::g_registers) [[unlikely]] {
+        switch (reg) {
+        case 0x1: tap::backend()->reg(0x01, s.rgbaq); break;
+        case 0x2: tap::backend()->reg(0x02, s.st); break;
+        case 0x3: tap::backend()->reg(0x03, s.uv); break;
+        case 0xA: tap::backend()->reg(0x0A, s.fog); break;
+        default: break;
+        }
+    }
 }
 
-void write_image(const std::uint8_t *data, std::uint32_t qwords) { feed_image(data, static_cast<std::size_t>(qwords) * 16); }
+void write_image(const std::uint8_t *data, std::uint32_t qwords) {
+    if (tap::g_registers) [[unlikely]] tap::backend()->image(data, qwords);
+    feed_image(data, static_cast<std::size_t>(qwords) * 16);
+}
 
 std::atomic<std::uint32_t> g_downloads{0};
 
@@ -1052,6 +1070,7 @@ void note_transfer(std::uint32_t reg, std::uint64_t value) {
 }
 
 void render_read_image(std::uint8_t *data, std::uint32_t qwords) {
+    if (tap::Backend *b = tap::backend()) b->read(qwords);
     const std::size_t bytes = static_cast<std::size_t>(qwords) * 16;
     std::memset(data, 0, bytes);
     if (!g_transfer.active || (g_state.trxdir & 3u) != 1) return;
@@ -1164,8 +1183,13 @@ void vblank(bool start) {
     if (start) {
         g_odd_field = !g_odd_field;
         raise(8);
-        if (queue::active()) queue::post(queue::kVblank, static_cast<std::uint32_t>(frame_count()), 0, nullptr, 0);
-        else {
+        tap::Backend *const b = tap::backend();
+        if (queue::active()) {
+            // with a backend, the display registers of this frame go along: the render thread cannot read them (tap.hpp)
+            const tap::Vsync v = b ? tap::vsync_now() : tap::Vsync{};
+            queue::post(queue::kVblank, static_cast<std::uint32_t>(frame_count()), 0, b ? &v : nullptr, b ? sizeof v : 0);
+        } else {
+            if (b) b->vsync(tap::vsync_now());
             trace::frame_start(frame_count());
 #ifdef PS2_GPU
             if (gpu_on()) gpu::flush();
@@ -1371,6 +1395,11 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
         case queue::kReset: render_reset(); break;
         case queue::kSoftReset: soft_reset(); break;
         case queue::kVblank:
+            if (tap::Backend *b = tap::backend(); b && h.bytes == sizeof(tap::Vsync)) {
+                tap::Vsync v;
+                std::memcpy(&v, payload, sizeof v);
+                b->vsync(v);
+            }
             trace::frame_start(h.arg0);
 #ifdef PS2_GPU
             if (gpu_on()) gpu::flush();
@@ -1510,6 +1539,7 @@ std::string g_state_error;
 
 void render_state(ps2::state::Stream &s) {
     flush_and_wait();
+    if (s.loading() && tap::backend()) tap::backend()->state_loaded();  // the stream cannot carry the loaded state (tap.hpp)
     if (s.loading()) {
         // What was read back from the picture memory of the program that has run on is not the picture memory that is loaded now: the
         // copies kept to answer the next read (and the ranges that are read a frame late) start again, as in a program that was

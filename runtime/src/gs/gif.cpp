@@ -2,6 +2,7 @@
 
 #include "gs.hpp"
 #include "queue.hpp"
+#include "tap.hpp"
 
 #include "ps2/state.hpp"
 
@@ -253,10 +254,12 @@ void reset() {
 }
 
 void render_reset() {
+    if (gs::tap::Backend *b = gs::tap::backend()) b->reset(gs::tap::Reset::gif);
     for (Path &p : g_paths) p = Path{};
 }
 
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (gs::tap::Backend *b = gs::tap::backend()) b->gif(path, data, qwc);
     GsSink sink{path};
     walk(g_paths[path], data, qwc, sink);
 }

@@ -70,6 +70,7 @@ else()
         runtime/src/ee_live.cpp
         runtime/src/ipu/ipu.cpp
         runtime/src/gs/gs.cpp
+        runtime/src/gs/dump.cpp
         runtime/src/gs/gif.cpp
         runtime/src/gs/queue.cpp
         runtime/src/gs/raster.cpp
