@@ -56,6 +56,7 @@ std::uint32_t crt_mode();
 std::uint32_t read32(std::uint32_t a);
 // INTC_STAT read straight from the memory slow path (the game's waiting loops hammer it), with the waiting-loop skip of hw.cpp
 std::uint32_t read_intc_stat();
+std::uint64_t read_gs_csr();  // GS CSR with the waiting-loop skip (memory.cpp, short way of the loads)
 // Counts the memory accesses that went the slow way (hardware registers, scratch memory of the vector units, ...) and system calls: a
 // waiting loop is only skipped when none happened between two of its reads
 extern std::uint64_t g_slow_seq;

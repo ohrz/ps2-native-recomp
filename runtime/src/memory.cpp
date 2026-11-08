@@ -251,9 +251,14 @@ std::uint16_t slow_ld16(std::uint32_t a) { return load_fast<std::uint16_t>(a); }
 std::uint32_t slow_ld32(std::uint32_t a) {
     // INTC_STAT is read in a tight loop by every game that waits for the next picture (sceGsSyncV): a short way for it, same value
     if (a == 0x1000F000u || a == 0xB000F000u) return hw::read_intc_stat();
+    // GS CSR: gsKit_vsync_wait reads it in a tight loop until VSINT is set. A short way with the waiting-loop skip, same value
+    if ((physical(a) & ~4u) == 0x12001000u) return static_cast<std::uint32_t>(hw::read_gs_csr() >> ((a & 4u) * 8u));
     return load_fast<std::uint32_t>(a);
 }
-std::uint64_t slow_ld64(std::uint32_t a) { return load_fast<std::uint64_t>(a); }
+std::uint64_t slow_ld64(std::uint32_t a) {
+    if (physical(a) == 0x12001000u) return hw::read_gs_csr();
+    return load_fast<std::uint64_t>(a);
+}
 
 void slow_ld128(std::uint32_t a, Reg128 &out) {
     if (const std::uint8_t *host = ram_mirror(physical(a))) {

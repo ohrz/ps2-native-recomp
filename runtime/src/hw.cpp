@@ -282,6 +282,12 @@ std::uint32_t read_intc_stat() {
     return value;
 }
 
+std::uint64_t read_gs_csr() {
+    const std::uint64_t value = gs::read_privileged(0x12001000u);
+    spin_watch(static_cast<std::uint32_t>(value ^ (value >> 32)));
+    return value;
+}
+
 std::uint32_t read32(std::uint32_t a) {
     if (a == kIntcStat) return read_intc_stat();
     if (a == kIntcMask) return g_intc_mask;
