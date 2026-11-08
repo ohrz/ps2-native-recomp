@@ -223,14 +223,14 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false) {
         }
         if (!e.empty()) u.pre += std::format("const v4u uv = {}; ", e);
         if (target == 0) {
-            u.post = std::format("{{ flags(r, uv, {}u); fl.set_mac(r.mac, r.status); }} ", d);
+            u.post = std::format("{{ flags_n(r, uv, {}u); fl.set_mac(r.mac, r.status); }} ", d);
             u.sets_flags = true;
             return u;
         }
         if (d == 0xF) u.post += std::format("vstore({}, uv); ", dst);
         else u.post += std::format("vstore({0}, vsel(vload({0}), uv, {1})); ", dst, lane_mask(d));
         u.sets_flags = flags;
-        if (flags && flags_live) u.post += std::format("flags(r, uv, {}u); fl.set_mac(r.mac, r.status); ", d);
+        if (flags && flags_live) u.post += std::format("flags_n(r, uv, {}u); fl.set_mac(r.mac, r.status); ", d);
         return u;
     }
     for (int i = 0; i < 4; ++i) {
@@ -402,7 +402,7 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         case 0x69: c = std::format("set_vi(r, {}, {}); ", it, unit0 ? "vu::itop(0)" : "vu::itop()"); break;
         case 0x6C: c = std::format("vu::kick(1, r.vi[{}]); ", is); break;
         case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x78: case 0x79: case 0x7A: case 0x7C: case 0x7D: case 0x7E:
-            c = std::format("efu(r, {}u, {}u, {}u); ", index, fs, fsf);
+            c = std::format("efu_value(r, {}u, r.vf[{}], {}u); ", index, fs, fsf);
             break;
         case 0x7B: break;
         default: l.supported = false; break;
@@ -484,6 +484,35 @@ std::string local_vi(std::string o) {
     }
     const std::size_t body = o.find("    goto L_");
     o.insert(body, declare);
+    if (!sync.empty()) {
+        replace_all(o, "vu::interpret(", sync + "vu::interpret(");
+        replace_all(o, "r.tpc = ", sync + "r.tpc = ");
+    }
+    return o;
+}
+
+// The same for the vector registers and ACC of a VU1 program: each one that the code uses is a local copy (vf_N, vf_acc). The
+// stores into VU memory go through mem (std::uint8_t), which can alias the register file r for the compiler. With r.vf it must
+// keep each register write in memory and load the registers again after each store into VU memory. With local copies it can
+// keep the values in vector registers and remove the writes that the program overwrites. The copies that the program writes go
+// back into r where the program ends (r.tpc) and before the interpreter continues it (vu::interpret). No other call reads the
+// vector registers through r: vu::kick reads VU memory, flags, clip_value, the divider and efu_value get the values.
+std::string local_vf(std::string o) {
+    std::string declare, sync;
+    for (int n = 0; n <= 32; ++n) {
+        const std::string get = n < 32 ? std::format("r.vf[{}]", n) : "r.acc", name = n < 32 ? std::format("vf_{}", n) : "vf_acc";
+        if (o.find(get) == std::string::npos) continue;
+        replace_all(o, get, name);
+        declare += std::format("    Reg128 {} = {};\n", name, get);
+        const bool written = o.find(std::format("vstore({},", name)) != std::string::npos || o.find(std::format("std::memcpy(&{},", name)) != std::string::npos ||
+                             o.find(std::format("{}.w[0] = ", name)) != std::string::npos || o.find(std::format("{}.w[1] = ", name)) != std::string::npos ||
+                             o.find(std::format("{}.w[2] = ", name)) != std::string::npos || o.find(std::format("{}.w[3] = ", name)) != std::string::npos;
+        if (written) sync += std::format("{} = {}; ", get, name);
+    }
+    if (declare.empty()) return o;
+    // before the first use: the shadow copies (n1 = vfix(vload(vf_1))) come after "(void)jpc;"
+    const std::string after = "    (void)jpc;\n";
+    o.insert(o.find(after) + after.size(), declare);
     if (!sync.empty()) {
         replace_all(o, "vu::interpret(", sync + "vu::interpret(");
         replace_all(o, "r.tpc = ", sync + "r.tpc = ");
@@ -683,7 +712,10 @@ std::string generate(const Program &p, std::string &name) {
         replace_all(o, "vu::interpret(1,", "vu::interpret(0,");
     }
     // Keep VI state in the register file for VU0 early-stop/budget exits.
-    return p.unit == 0 ? o : local_vi(o);
+    if (p.unit == 0) return o;
+    o = local_vi(o);
+    static const bool keep_vf = std::getenv("PS2_VURECOMP_NO_LOCAL_VF") != nullptr;  // for a comparison of the generated code only
+    return keep_vf ? o : local_vf(o);
 }
 
 }
@@ -692,7 +724,7 @@ namespace ps2::vurecomp {
 
 // Bump this when the generated code changes in a way the headers do not show (a change in this file): libraries made earlier
 // are then left alone and built again (vu_live.cpp).
-const char *const kGeneratorVersion = "vurecomp 5";
+const char *const kGeneratorVersion = "vurecomp 6";
 
 Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets) {
     std::vector<Program> programs;

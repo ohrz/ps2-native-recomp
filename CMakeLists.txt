@@ -261,6 +261,13 @@ if(PS2_GENERATED)
     target_include_directories(ps2game PRIVATE "${PS2_GENERATED}")
     target_link_libraries(ps2game PUBLIC ps2runtime)
     target_compile_options(ps2game PRIVATE -Wno-unused-label -Wno-unused-variable)
+    # The VU1 programs keep their registers in local copies (vurecomp_gen.cpp, local_vf). The compiler then unrolls their vertex
+    # loops up to eight times (a program of 30 instructions grows from 2.6 to 19 KB): no unrolling, the hot programs must stay
+    # in the 32 KB instruction cache of the Cortex-A53.
+    if(NOT MSVC)
+        file(GLOB PS2_VU_UNITS CONFIGURE_DEPENDS "${PS2_GENERATED}/vu1_*.cpp")
+        set_source_files_properties(${PS2_VU_UNITS} PROPERTIES COMPILE_OPTIONS "-fno-unroll-loops")
+    endif()
 
     if(EMSCRIPTEN)
         set(PS2_WEB_ELF "" CACHE FILEPATH "Game executable preloaded as /game/core.elf")
