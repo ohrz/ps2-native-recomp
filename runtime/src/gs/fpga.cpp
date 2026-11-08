@@ -249,6 +249,8 @@ private:
     bool failed_ = false;
     bool verbose_ = false;
     bool clear_ = true;
+    double send_ms_ = 0;  // PS2_GS_FPGA_VERBOSE=1: time in the ring writes since the last vsync
+    std::chrono::steady_clock::time_point last_vsync_{};
     bool hw_clear_ = false;  // the bitstream has MEM_CTRL CLEAR (K79): a GS reset clears the memory without IMAGE data
     gsfpga_t dev_{};
     gsfpga_region_t region_{};
@@ -550,7 +552,9 @@ void Fpga::release() {
 void Fpga::send(const void *data, std::uint32_t qwc) {
     if (failed_ || !qwc) return;
     std::size_t written = 0;
+    const auto t0 = verbose_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int r = gsfpga_gif_write(&dev_, data, qwc, kWaitUs, &written);
+    if (verbose_) send_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     n_qw_ += written;
     if (r != GSFPGA_OK) fail("write into the GIF ring", r);
 }
@@ -1013,8 +1017,11 @@ void Fpga::vsync(const Vsync &v) {
     tp[5] = clk::now();
     if (verbose_) {
         auto ms = [&](int a, int b) { return std::chrono::duration<double, std::milli>(tp[b] - tp[a]).count(); };
-        std::fprintf(stderr, "[gs-fpga] vsync %llu: pace %.3f, frame wait %.3f, drain %.3f, registers %.3f, flip wait and start %.3f ms\n",
-                     static_cast<unsigned long long>(v.frame), ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5));
+        const double since = last_vsync_.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(tp[0] - last_vsync_).count() : 0.0;
+        std::fprintf(stderr, "[gs-fpga] vsync %llu: since the last vsync %.3f (ring writes %.3f), pace %.3f, frame wait %.3f, drain %.3f, registers %.3f, flip wait and start %.3f ms\n",
+                     static_cast<unsigned long long>(v.frame), since, send_ms_, ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5));
+        send_ms_ = 0;
+        last_vsync_ = tp[5];
     }
     if (compare_every_ && v.frame % compare_every_ == 0) compare(v.frame);
 }
