@@ -601,7 +601,7 @@ PS2_VU_INLINE v4u vfix(v4u x) {
     const __m128i xi = (__m128i)x;
     const __m128i magnitude = _mm_and_si128(xi, _mm_set1_epi32(0x7FFFFFFF));
     const __m128i clamped = _mm_min_epu32(magnitude, _mm_set1_epi32(0x7F7FFFFF));
-    const __m128i normal = _mm_cmpgt_epi32(clamped, _mm_set1_epi32(0x007FFFFF));
+    const __m128i normal = _mm_cmpgt_epi32(magnitude, _mm_set1_epi32(0x007FFFFF));  // on the magnitude: in parallel with the minimum
     return (v4u)_mm_or_si128(_mm_and_si128(xi, _mm_set1_epi32(static_cast<int>(0x80000000u))), _mm_and_si128(clamped, normal));
 }
 #elif defined(__SSE2__)
@@ -616,6 +616,20 @@ PS2_VU_INLINE v4u vfix(v4u x) {
     const __m128 clamped = _mm_min_ps(magnitude, _mm_castsi128_ps(_mm_set1_epi32(0x7F7FFFFF)));
     const __m128 normal = _mm_cmpge_ps(clamped, _mm_castsi128_ps(_mm_set1_epi32(0x00800000)));
     return (v4u)_mm_or_si128(_mm_and_si128(xi, _mm_set1_epi32(static_cast<int>(0x80000000u))), _mm_castps_si128(_mm_and_ps(clamped, normal)));
+}
+#elif defined(__aarch64__)
+// The same on every one of the 2^32 inputs (checked one by one against vfix_generic, tests/vu_vfix_neon.cpp), with integer
+// operations only: 5 instructions and a chain of 4 from input to output, against 6 and 5 of vfix_generic (FABS, SMIN, FCMGE, AND,
+// ORR). The minimum cuts the magnitude at the largest float, the compare on the magnitude (not on the minimum, so both run at the
+// same time) finds the normal numbers, and BIT puts the sign of the input back. On the Cortex-A53 each 128-bit operation takes two
+// cycles to issue, and the vector programs are one long chain of these steps. BIT is inline assembly: the compiler turns the
+// intrinsic for it into AND, BIC and ORR.
+PS2_VU_INLINE v4u vfix(v4u x) {
+    const v4u magnitude = x & 0x7FFFFFFFu;
+    const v4u clamped = __builtin_elementwise_min(magnitude, vsplat(0x7F7FFFFFu));
+    v4u out = clamped & (v4u)(magnitude > 0x007FFFFFu);
+    __asm__("bit %0.16b, %1.16b, %2.16b" : "+w"(out) : "w"(x), "w"(vsplat(0x80000000u)));
+    return out;
 }
 #else
 PS2_VU_INLINE v4u vfix(v4u x) { return vfix_generic(x); }
@@ -666,6 +680,21 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
     const __m128i t = _mm_cvttps_epi32(f);
     const __m128 big = _mm_cmpge_ps(f, _mm_set1_ps(2147483648.0f));
     return (v4u)_mm_xor_si128(t, _mm_castps_si128(big));
+}
+#elif defined(__aarch64__)
+// FCVTZS with fraction bits multiplies by 2^fraction without a rounding step (a power of two), truncates and saturates: 0x7FFFFFFF
+// from 2^31 up, 0x80000000 from -2^31 down. That is vftoi_generic: vfix leaves no NaN, the product with 2^fraction is exact or an
+// infinity, and both saturate the same way (checked on every one of the 2^32 inputs for each of the four fractions,
+// tests/vu_vfix_neon.cpp). The fraction is a constant in the compiled programs, so the switch goes away.
+PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
+    const float32x4_t f = (float32x4_t)vfix(x);
+    switch (fraction) {
+    case 0: return (v4u)vcvtq_s32_f32(f);
+    case 4: return (v4u)vcvtq_n_s32_f32(f, 4);
+    case 12: return (v4u)vcvtq_n_s32_f32(f, 12);
+    case 15: return (v4u)vcvtq_n_s32_f32(f, 15);
+    default: return vftoi_generic(x, fraction);
+    }
 }
 #else
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction); }
@@ -746,6 +775,25 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     Reg128 uf;
     std::memcpy(&uf, &v, 16);
     flags(r, uf, dest);
+}
+#endif
+
+// The flags of an upper result of the compiled VU1 programs (vurecomp_gen.cpp): these went through vfix (vaddn, vmaddn and the
+// others) or are a sum or product with a constant lane of vf00, so no lane has an exponent of 255 and a zero exponent is a zero.
+// The overflow bits of the MAC flags are then 0 (a magnitude of 0x7FFFFFFF needs the exponent 255), and the underflow bits are
+// 0 in every version of flags. The result is the same as flags(r, v, dest) for these values (tests/vu_vfix_neon.cpp compares
+// them), with fewer operations: no overflow compare, and the status nibble from two tests of the MAC flags.
+#if defined(__SSE2__)
+PS2_VU_INLINE void flags_n(Vu0Regs &r, v4u v, unsigned dest) { flags(r, v, dest); }
+#else
+PS2_VU_INLINE void flags_n(Vu0Regs &r, v4u v, unsigned dest) {
+    // Lane x is bit 3 of a nibble (dest, MAC). The lanes have no common bits, thus the sum of the lanes is their OR.
+    const v4u zero = (v4u)((v & 0x7F800000u) == 0u) & v4u{0x8u, 0x4u, 0x2u, 0x1u};
+    const v4u sign = (v4u)((v4i)v < 0) & v4u{0x80u, 0x40u, 0x20u, 0x10u};
+    const std::uint32_t mac = __builtin_reduce_add(zero | sign) & (dest | (dest << 4));
+    r.mac = mac;
+    const std::uint32_t nibble = ((mac & 0x0Fu) != 0u ? 1u : 0u) | ((mac & 0xF0u) != 0u ? 2u : 0u);
+    r.status = (r.status & 0xFF0u) | nibble | (nibble << 6);
 }
 #endif
 
@@ -975,8 +1023,8 @@ inline std::uint32_t efu_exponential(std::uint32_t x) {
     return efu_reciprocal(sum);
 }
 
-inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
-    const Reg128 &v = r.vf[fs];
+// v is the register fs: the compiled VU1 programs keep their vector registers in local copies (vurecomp_gen.cpp, local_vf).
+inline void efu_value(Vu0Regs &r, unsigned index, const Reg128 &v, unsigned fsf) {
     switch (index) {
     case 0x70: r.p = efu_squares(v); break;
     case 0x71: r.p = efu_reciprocal(efu_squares(v)); break;
@@ -994,5 +1042,7 @@ inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) {
     default: break;
     }
 }
+
+inline void efu(Vu0Regs &r, unsigned index, unsigned fs, unsigned fsf) { efu_value(r, index, r.vf[fs], fsf); }
 
 }

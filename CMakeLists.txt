@@ -239,6 +239,10 @@ if(NOT EMSCRIPTEN)
     # the COP2 macro arithmetic with four lanes and the vector MAC flags against the scalar code, no game needed: ninja ps2vumacrotest
     add_executable(ps2vumacrotest EXCLUDE_FROM_ALL tests/vu_macro_simd.cpp)
     target_include_directories(ps2vumacrotest PRIVATE runtime/include)
+    # vfix and vftoi of the compiled VU programs (SSE4.1, SSE2, AArch64) against the generic code on all 2^32 inputs, and flags_n
+    # against flags: ninja ps2vfixtest
+    add_executable(ps2vfixtest EXCLUDE_FROM_ALL tests/vu_vfix_neon.cpp)
+    target_include_directories(ps2vfixtest PRIVATE runtime/include)
     # an UNPACK with CL 0 (or before any STCYCL) takes its data and the stream stays in step, no game needed: ninja ps2viftest
     add_executable(ps2viftest EXCLUDE_FROM_ALL tests/vif_cycle.cpp)
     target_include_directories(ps2viftest PRIVATE runtime/src)
