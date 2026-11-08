@@ -59,6 +59,7 @@
 #include "dump.hpp"
 #include "gs.hpp"
 #include "tap.hpp"
+#include "../evdev_pad.hpp"
 
 #include "ps2/os.hpp"
 
@@ -433,6 +434,7 @@ bool Fpga::open() {
         std::fprintf(stderr, "[gs-fpga] frame buffers %ux%u: %s, no display path\n", fb_w_, fb_h_, gsfpga_strerror(r));
     }
     if (model_) model_->armed = true;
+    else ps2::evdev::start_evdev_pad();  // the board has no window: keyboard and controller come from /dev/input
     std::fprintf(stderr, "[gs-fpga] FPGA GS %s (%s), region 0x%llX, ring 1 MiB, frame buffers %ux%u, display %s\n", mirror_ ? "mirror" : "draws",
                  model_ ? "model" : "hardware", static_cast<unsigned long long>(base), fb_w_, fb_h_, model_ ? "none" : show_mode_.c_str());
     return true;

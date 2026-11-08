@@ -56,6 +56,7 @@ else()
         runtime/src/memory.cpp
         runtime/src/dispatch.cpp
         runtime/src/system.cpp
+        runtime/src/evdev_pad.cpp
         runtime/src/kernel.cpp
         runtime/src/hw.cpp
         runtime/src/cop.cpp
