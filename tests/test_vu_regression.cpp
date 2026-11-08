@@ -22,7 +22,7 @@ namespace gs::queue {
     Ring &vu() { static Ring ring; return ring; }
     Role &role() { static Role r = Role::Emulation; return r; }
     bool vu_active() { return false; }
-    void Ring::post(Type, std::uint32_t, std::uint32_t, const void *, std::uint32_t) {}
+    void Ring::post(Type, std::uint32_t, std::uint32_t, const void *, std::uint32_t, bool) {}
 }
 namespace vu {
 namespace jit {

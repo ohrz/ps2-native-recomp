@@ -1002,6 +1002,7 @@ void run_vu_thread() {
             }
             in.pop(h);
         }
+        gs::queue::render().flush();  // no lazy GIF data may wait in the render ring while this thread has nothing to do
         const auto start = std::chrono::steady_clock::now();
         bool found = false;
         if (spin_us > 0) {

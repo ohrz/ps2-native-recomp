@@ -100,14 +100,30 @@ Ring &outbox() {
 bool active() { return g_render.active(); }
 bool vu_active() { return g_vu.active(); }
 
-void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) { outbox().post(type, arg0, arg1, data, bytes); }
+void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy) { outbox().post(type, arg0, arg1, data, bytes, lazy); }
+
+namespace {
+
+// PS2_LAZY_WAKE_KB=<n>: a lazy post wakes the sleeping consumer only when this many KiB of lazy posts did not wake it (default 128,
+// 0 wakes for each post as before). The vector unit thread sends the GIF packets of VU1 (XGKICK) and of PATH2/3 lazily: about 2600
+// messages for each GoW2 picture, and each wake of the render thread is a system call on both threads. The consumer still finds
+// all messages in their order, so the result does not change, only when the render thread starts on them.
+std::uint64_t lazy_limit() {
+    static const std::uint64_t limit = [] {
+        const char *text = std::getenv("PS2_LAZY_WAKE_KB");
+        return (text ? std::strtoull(text, nullptr, 10) : 128ull) * 1024ull;
+    }();
+    return limit;
+}
+
+}
 
 void Ring::start(std::size_t capacity) {
     buffer_ = std::make_unique<std::uint8_t[]>(capacity);
     capacity_ = capacity;
 }
 
-void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes) {
+void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy) {
     const std::uint64_t need = sizeof(Header) + align16(bytes);
     std::uint64_t head = head_.load(std::memory_order_relaxed);
     for (;;) {
@@ -122,6 +138,8 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
             }
             break;
         }
+        // The ring is full: the consumer must make room, so it must not sleep on lazy posts.
+        flush();
         producer_waiting_.store(1);
         if (head + pad + need - tail_.load() > capacity_) {
             const std::uint64_t t0 = qs_on() ? now_us() : 0;
@@ -133,13 +151,30 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
     const Header h{type, bytes, arg0, arg1};
     std::memcpy(at, &h, sizeof h);
     if (bytes) std::memcpy(at + sizeof h, data, bytes);
-    head_.store(head + need, std::memory_order_release);
-    posted_.fetch_add(1);
+    // Sequentially consistent store and load: either the consumer sees the new head after it set consumer_waiting_, or the
+    // load below sees the flag (wait_for_work does the opposite order).
+    head_.store(head + need, std::memory_order_seq_cst);
     if (qs_on()) { QStats &q = g_qs[this == &g_render ? 0 : 1]; q.posts.fetch_add(1, std::memory_order_relaxed); q.bytes.fetch_add(need, std::memory_order_relaxed); }
+    if (lazy) {
+        lazy_bytes_ += need;
+        if (lazy_bytes_ < lazy_limit()) return;
+    }
+    lazy_bytes_ = 0;
+    if (consumer_waiting_.load(std::memory_order_seq_cst)) wake_consumer();
+}
+
+void Ring::wake_consumer() {
     if (consumer_waiting_.exchange(0)) {
+        posted_.fetch_add(1);
         if (qs_on()) g_qs[this == &g_render ? 0 : 1].notifies.fetch_add(1, std::memory_order_relaxed);
         notify(posted_);
     }
+}
+
+void Ring::flush() {
+    if (!lazy_bytes_) return;
+    lazy_bytes_ = 0;
+    if (consumer_waiting_.load(std::memory_order_seq_cst)) wake_consumer();
 }
 
 bool Ring::peek(Header &header, const std::uint8_t *&payload) {
@@ -159,9 +194,12 @@ bool Ring::peek(Header &header, const std::uint8_t *&payload) {
 }
 
 void Ring::pop(const Header &header) {
-    tail_.store(tail_.load(std::memory_order_relaxed) + sizeof(Header) + align16(header.bytes), std::memory_order_release);
-    freed_.fetch_add(1);
-    if (producer_waiting_.exchange(0)) notify(freed_);
+    // The same pairing as in post: either the producer sees the new tail after it set producer_waiting_, or this load sees the flag.
+    tail_.store(tail_.load(std::memory_order_relaxed) + sizeof(Header) + align16(header.bytes), std::memory_order_seq_cst);
+    if (producer_waiting_.load(std::memory_order_seq_cst) && producer_waiting_.exchange(0)) {
+        freed_.fetch_add(1);
+        notify(freed_);
+    }
 }
 
 void Ring::wake() {
@@ -224,6 +262,8 @@ void Ring::wait_for_work(int timeout_ms) {
     (void)seen;
     std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 1)));
 #endif
+    // Awake (a wake, a time-out or a lost race): the producer must not make a system call for a consumer that does not sleep.
+    consumer_waiting_.store(0, std::memory_order_relaxed);
 }
 
 }
