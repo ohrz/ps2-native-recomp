@@ -1036,6 +1036,10 @@ Rendered render_pending(bool surface, const std::function<void(const std::uint32
             gs::present(regs);
             if (!copy) return;
         }
+        // A headless run with threads keeps only the pictures of --frame-at and --frame-every, as a run without threads (dump_frame).
+        // Do not read the other pictures: with the FPGA GS each read waits for the GS, flushes its memory and copies 4 MiB from
+        // device memory, while the GS has no new data (PLAN O19 of fpga-recomp).
+        if (copy && g_options.sync_pictures && !frame_capture_requested(gs::present_frame())) return;
         std::uint32_t width = 0, height = 0;
         if (copy && (g_options.sync_pictures ? gs::display(regs, frame, width, height) : gs::copy_frame(regs, frame, width, height))) copy(frame.data(), width, height);
     }, budget_ms);

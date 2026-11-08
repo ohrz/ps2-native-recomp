@@ -52,7 +52,7 @@ struct Options {
     std::string frames_dir;
     std::uint32_t frame_every = 60;
     std::vector<std::uint64_t> frame_capture_frames; // additional exact frames requested by --frame-at
-    bool sync_pictures = false;  // render_pending reads each picture back at once instead of a picture or two later (headless runs with threads)
+    bool sync_pictures = false;  // render_pending reads each requested picture (--frame-at, --frame-every) back at once instead of a picture or two later (headless runs with threads)
     std::vector<Press> presses;
     std::vector<AxisPress> axis_presses;
     std::vector<Patch> patches;
