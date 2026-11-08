@@ -7,6 +7,7 @@
 #include "ps2/state.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -103,7 +104,9 @@ struct GsSink {
     void image(const std::uint8_t *data, std::uint32_t qwords) { gs::write_image(data, qwords); }
 };
 
-void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc) {
+// Walks the GIF tags of a path without the GS and gives each A+D write of a register 0x50 to 0x62 to `on_ad`.
+template <typename OnAd>
+void scan_with(Path &p, const std::uint8_t *data, std::uint32_t qwc, OnAd &&on_ad) {
     std::uint32_t i = 0;
     while (i < qwc) {
         Reg128 q;
@@ -129,8 +132,7 @@ void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc) {
                 if (((p.regs >> (p.reg * 4)) & 0xFu) == 0xEu && at[8] >= 0x50 && at[8] <= 0x62) {
                     std::uint64_t value;
                     std::memcpy(&value, at, 8);
-                    if (at[8] >= 0x60) gs::signal(at[8], value);
-                    else if (at[8] <= 0x53) gs::note_transfer(at[8], value);
+                    on_ad(at[8], value);
                 }
                 if (++p.reg >= p.nreg) {
                     p.reg = 0;
@@ -161,7 +163,36 @@ void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc) {
     }
 }
 
+void scan(Path &p, const std::uint8_t *data, std::uint32_t qwc) {
+    scan_with(p, data, qwc, [](std::uint32_t reg, std::uint64_t value) {
+        if (reg >= 0x60) gs::signal(reg, value);
+        else if (reg <= 0x53) gs::note_transfer(reg, value);
+    });
+}
+
 Path g_scan[4];
+
+// Check of the run with threads (PS2_THREADS=1). The emulation thread raises the GS signals (SIGNAL, FINISH, LABEL) when it
+// sends the GIF data (scan above), at the same time as a run without threads. It cannot do that for two kinds of data:
+//   [0] PATH1: the XGKICK of a VU1 microprogram. VU1 runs on the vector unit thread, the emulation thread does not see the data.
+//   [1] PATH3 data that MSKPATH3 held back: a run without threads raises the signal when the data goes to the GS, later.
+// The vector unit thread walks this data again (g_guard) and counts each signal write. A count above zero means that this
+// run with threads is not exact (CSR, SIGLBLID and the GS interrupts come at other times or not at all). gif::stats shows it.
+std::atomic<std::uint64_t> g_lost_signals[2];
+Path g_guard[4];         // vector unit thread only
+bool g_releasing = false;  // vector unit thread only: release() sends held PATH3 data now
+
+void guard(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (path != 1 && path != 3) return;
+    const int kind = path == 1 ? 0 : 1;
+    const bool counts = path == 1 || g_releasing;
+    scan_with(g_guard[path], data, qwc, [&](std::uint32_t reg, std::uint64_t) {
+        if (reg < 0x60 || !counts) return;
+        if (g_lost_signals[kind].fetch_add(1, std::memory_order_relaxed) == 0)
+            std::fprintf(stderr, "[gif] PS2_THREADS: a GS signal write (register 0x%02X) in %s: the run with threads is not exact from here on\n", reg,
+                         kind ? "PATH3 data held by MSKPATH3" : "a PATH1 packet (VU1 XGKICK)");
+    });
+}
 
 // PATH3 under VIF1's MSKPATH3: while the mask is up a real GIF leaves channel 2's data
 // waiting, and a mask that comes up while a packet is under way stops PATH3 at the packet's
@@ -187,6 +218,7 @@ void out(int path, const std::uint8_t *data, std::uint32_t qwc) {
         return;
     }
     if (gs::queue::role() != gs::queue::Role::Vu) scan(g_scan[path], data, qwc);
+    else guard(path, data, qwc);
     gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(path), qwc, data, qwc * 16);
 }
 
@@ -222,6 +254,7 @@ std::uint32_t packet_length(const std::uint8_t *data, std::uint32_t qwc) {
 // Lets held data out while PATH3 may run; with only_one, just the next packet.
 void release(bool only_one) {
     Held &h = g_held;
+    g_releasing = true;
     std::size_t done = 0;
     const std::uint32_t total = static_cast<std::uint32_t>(h.data.size() / 16);
     while (done < total && (!h.masked || h.mid_packet)) {
@@ -231,12 +264,14 @@ void release(bool only_one) {
         done += n;
         if (only_one && !h.mid_packet) break;
     }
+    g_releasing = false;
     h.data.erase(h.data.begin(), h.data.begin() + static_cast<std::ptrdiff_t>(done * 16));
 }
 
 }
 
 void drop_held() {
+    for (Path &p : g_guard) p = Path{};  // a GIF reset: the check of the threads (guard) starts again at a tag
     const bool masked = g_held.masked;
     g_held = Held{};
     g_held.masked = masked;
@@ -294,6 +329,9 @@ void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(
 bool busy(int path) { return g_paths[path].active; }
 
 void stats() {
+    if (const std::uint64_t a = g_lost_signals[0].load(), b = g_lost_signals[1].load(); a || b)
+        std::fprintf(stderr, "[gif] PS2_THREADS: %llu GS signal writes in PATH1 packets and %llu in held PATH3 data: this run with threads was not exact\n",
+                     static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
     for (int p = 1; p < 4; ++p)
         std::fprintf(stderr, "[gif] path %d tags: packed %llu reglist %llu image %llu\n", p,
                      static_cast<unsigned long long>(g_tags[p][0]), static_cast<unsigned long long>(g_tags[p][1]),
@@ -349,6 +387,8 @@ void state(ps2::state::Stream &s) {
     s.pod(g_stat);
     s.pod(g_tags);
     s.pod(g_scan);
+    if (s.loading())
+        for (Path &p : g_guard) p = Path{};  // the vector unit thread is idle here (machine_state, sync_vu_thread)
 }
 
 }
