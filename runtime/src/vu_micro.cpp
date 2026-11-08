@@ -1013,7 +1013,8 @@ void time_report() {
 }
 
 void time_note(std::uint64_t key, std::uint64_t ticks) {
-    static const bool registered = (std::atexit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
+    // time_rows() first: its map must be made before time_report is registered, else the map is destroyed before the report reads it.
+    static const bool registered = (time_rows(), std::atexit(time_report), time_start() = std::chrono::steady_clock::now(), time_first_stamp() = time_stamp(), true);
     (void)registered;
     TimeRow &row = time_rows()[key];
     ++row.calls;
