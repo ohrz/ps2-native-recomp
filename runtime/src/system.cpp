@@ -38,6 +38,9 @@
 #include <iterator>
 #include <mutex>
 #include <stdexcept>
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#endif
 #ifndef __EMSCRIPTEN__
 #include <condition_variable>
 #include <ctime>
@@ -216,19 +219,61 @@ void latch_pads() {
     }
 }
 
+// The CPU time clocks of the emulation, vector unit and render threads (index: Who in thread_tune). Each thread writes its
+// clock one time at its start. PS2_TIME reads them to show how the work of a frame goes to the threads.
+std::atomic<int> g_thread_clock[3];
+std::atomic<bool> g_thread_clock_set[3];
+
+void note_thread_clock(int who) {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    clockid_t id;
+    if (pthread_getcpuclockid(pthread_self(), &id) != 0) return;
+    g_thread_clock[who].store(static_cast<int>(id), std::memory_order_relaxed);
+    g_thread_clock_set[who].store(true, std::memory_order_release);
+#else
+    (void)who;
+#endif
+}
+
+// CPU time of a thread in ms, or a negative value if the thread did not start (or the system has no thread clock).
+double thread_clock_ms(int who) {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    if (!g_thread_clock_set[who].load(std::memory_order_acquire)) return -1.0;
+    timespec t{};
+    if (clock_gettime(static_cast<clockid_t>(g_thread_clock[who].load(std::memory_order_relaxed)), &t) != 0) return -1.0;
+    return static_cast<double>(t.tv_sec) * 1000.0 + static_cast<double>(t.tv_nsec) / 1e6;
+#else
+    (void)who;
+    return -1.0;
+#endif
+}
+
 void time_frames() {
     static const char *spec = std::getenv("PS2_TIME");
     if (!spec) return;
     static const std::uint64_t from = std::strtoull(spec, nullptr, 10);
     static const std::uint64_t count = std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 10) : 500;
     static std::chrono::steady_clock::time_point start;
+    static double cpu_start[3];
     if (g_frames == from) {
         gs::flush_and_wait();
         start = std::chrono::steady_clock::now();
+        for (int w = 0; w < 3; ++w) cpu_start[w] = thread_clock_ms(w);
     } else if (g_frames == from + count) {
         gs::flush_and_wait();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "[time] frames %llu-%llu: %.2f ms per frame\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(from + count), ms / static_cast<double>(count));
+        // With threads (PS2_THREADS=1): the CPU time of each thread per frame. The wall time above is about the largest of them.
+        static const char *const names[3] = {"emulation", "vector units", "render"};
+        char line[160];
+        int used = 0;
+        for (int w = 0; w < 3; ++w) {
+            const double end = thread_clock_ms(w);
+            if (end < 0.0 || cpu_start[w] < 0.0) continue;
+            used += std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used), "%s%s %.2f", used ? ", " : "", names[w], (end - cpu_start[w]) / static_cast<double>(count));
+        }
+        if (used) std::fprintf(stderr, "[time] frames %llu-%llu: CPU ms per frame of the threads: %s\n", static_cast<unsigned long long>(from),
+                               static_cast<unsigned long long>(from + count), line);
     }
 }
 
@@ -793,7 +838,7 @@ void thread_tune(Who who) {
     const std::string prio = tune_item("PS2_PRIO", static_cast<int>(who));
     if (!prio.empty() && prio != "-") SetThreadPriority(GetCurrentThread(), std::atoi(prio.c_str()));
 #else
-    (void)who;
+    note_thread_clock(static_cast<int>(who));
 #endif
 }
 
