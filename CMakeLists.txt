@@ -152,6 +152,12 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2displaylinestest PRIVATE synchronization)
     endif()
+    # the ALSA sound of the run without a window (host/alsa_out.hpp, fpga-recomp), no game and no runtime needed: ninja ps2alsatest
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EMSCRIPTEN)
+        add_executable(ps2alsatest EXCLUDE_FROM_ALL tests/alsa_out_test.cpp host/alsa_out.cpp host/alsa_pcm.cpp host/stretch.cpp)
+        target_include_directories(ps2alsatest PRIVATE host)
+        target_link_libraries(ps2alsatest PRIVATE ${CMAKE_DL_LIBS} pthread)
+    endif()
     # replay of a GS dump (PS2_GS_DUMP, docs/gs-dump.md) with the CPU GS, no game needed: ninja ps2gsreplay
     add_executable(ps2gsreplay EXCLUDE_FROM_ALL host/gs_replay.cpp)
     target_include_directories(ps2gsreplay PRIVATE runtime/src)
@@ -271,6 +277,13 @@ if(PS2_GENERATED)
 
     add_executable(ps2run host/main.cpp)
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
+    # Linux: the game's sound in the run without a window goes to ALSA (host/alsa_out.hpp, libasound.so.2 through dlopen,
+    # no ALSA headers needed). host/stretch.cpp is also in the SDL block below, CMake keeps one copy.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(ps2run PRIVATE host/alsa_out.cpp host/alsa_pcm.cpp host/stretch.cpp)
+        target_compile_definitions(ps2run PRIVATE PS2_ALSA)
+        target_link_libraries(ps2run PRIVATE ${CMAKE_DL_LIBS})
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
         target_sources(ps2run PRIVATE host/profile.cpp)
         target_compile_definitions(ps2run PRIVATE PS2_PROFILE)

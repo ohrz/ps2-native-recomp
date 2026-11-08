@@ -11,6 +11,9 @@
 #ifdef PS2_PROFILE
 #include "profile.hpp"
 #endif
+#ifdef PS2_ALSA
+#include "alsa_out.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -696,13 +699,62 @@ static void log_machine() {
     std::fprintf(stderr, "[cpu] %s: %s\n", name.c_str(), detail);
 }
 
+#ifdef PS2_ALSA
+// The game's sound in the run without a window goes to an ALSA device (host/alsa_out.hpp, PLAN M7 of fpga-recomp). The default
+// is the HDMI card of the ZCU106 when it exists, thus the runs on a PC do not change. PS2_AUDIO_ALSA=<device> selects another
+// device, PS2_AUDIO_ALSA=0 switches the sound off. The sound does not set the pace (PS2_GS=fpga paces on the GS vsync): when the
+// game is slow, the sound is stretched, then silent, and the emulation never waits for the device. PS2_AUDIO_PACE=1 lets the
+// device clock set the pace, as in a window.
+static ps2alsa::Out &alsa_out() {
+    static ps2alsa::Out out;
+    return out;
+}
+
+static void stop_alsa_sound() {
+    ps2alsa::Out &out = alsa_out();
+    if (!out.running()) return;
+    ps2::set_audio_sink(nullptr);
+    out.stop();
+    std::fprintf(stderr, "[audio] ALSA: %s\n", out.summary().c_str());
+}
+
+static void start_alsa_sound() {
+    const char *setting = std::getenv("PS2_AUDIO_ALSA");
+    // PS2_AUDIO_DUMP of a run without a sound device writes the sound of the chip only when no sink is set: keep that
+    if (!setting && !ps2::os::env("PS2_AUDIO_DUMP").empty()) return;
+    ps2alsa::OutConfig config = ps2alsa::config_from_env();
+    config.device = ps2alsa::choose_device(setting, setting ? std::string() : ps2alsa::read_cards());
+    if (config.device.empty()) return;
+    ps2alsa::Out &out = alsa_out();  // made before the atexit call below, thus destroyed after stop_alsa_sound
+    if (!out.start(config)) {
+        std::fprintf(stderr, "[audio] no ALSA sound on %s: %s\n", config.device.c_str(), out.error().c_str());
+        return;
+    }
+    ps2::set_audio_sink([](const std::int16_t *samples, std::size_t frames) { alsa_out().push(samples, frames); });
+    auto previous = ps2::g_options.on_vblank;
+    ps2::g_options.on_vblank = [previous] {
+        if (previous) previous();
+        alsa_out().frame();
+    };
+    std::atexit(stop_alsa_sound);
+    char stretch[48] = "no stretch (PS2_AUDIO_STRETCH=0)";
+    if (config.pipe.stretch) std::snprintf(stretch, sizeof stretch, "stretch up to x%.1f", config.pipe.max_ratio);
+    std::fprintf(stderr, "[audio] ALSA device %s: %u Hz, 2 channels, period %zu frames, %s; %s\n", config.device.c_str(), config.rate,
+                 config.period, stretch, config.pace ? "the sound sets the pace (PS2_AUDIO_PACE=1)" : "the sound does not set the pace (PS2_AUDIO_PACE=1 changes that)");
+}
+#endif
+
 // The window run's threads without a window (PS2_THREADS=1): this thread draws, one runs the vector units, one is the emulation.
 // The emulation waits for the drawing as in a window (post_present lets it run two pictures ahead), nothing is shown.
 // --frames-dir works too: the pictures are read back here, on the drawing side, at the same frames as in a run with one thread, under the
 // same names (a picture that cannot be shown, such as one while the display is off, is skipped).
 static int run_threads_headless(const std::function<int()> &emulate) {
     ps2::init_graphics();
-    ps2::g_options.on_vblank = [] { ps2::post_present(); };
+    // keep a callback that was set before (the ALSA sound)
+    ps2::g_options.on_vblank = [previous = ps2::g_options.on_vblank] {
+        ps2::post_present();
+        if (previous) previous();
+    };
     const std::string pictures = ps2::g_options.frames_dir;
     ps2::g_options.frames_dir.clear();  // the emulation thread must not read the picture back itself
     ps2::g_options.sync_pictures = true;
@@ -734,6 +786,9 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     while (!done.load())
         if (ps2::render_pending(false, pictures.empty() ? none : save, nullptr, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
     emulation.join();
+#ifdef PS2_ALSA
+    stop_alsa_sound();
+#endif
     std::fflush(nullptr);
     std::_Exit(result);
 }
@@ -1004,11 +1059,20 @@ int main(int argc, char **argv) {
         return run_window(emulate);
     }
 #endif
+#ifdef PS2_ALSA
+    start_alsa_sound();
+#endif
     // PS2_THREADS=1: a headless run with the three threads of a window run (emulation, vector units, drawing) so that replays and
     // tests can cover the path a player's window takes (docs/sh2.md).
     if (ps2::os::env("PS2_THREADS") == "1") {
         log_machine();
         return run_threads_headless(emulate);
     }
+#ifdef PS2_ALSA
+    const int result = emulate();
+    stop_alsa_sound();
+    return result;
+#else
     return emulate();
+#endif
 }
