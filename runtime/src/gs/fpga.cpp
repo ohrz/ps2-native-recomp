@@ -52,6 +52,10 @@
 //                                           dump (docs/gs-dump.md). Offline test of the stream.
 //               PS2_GS_FPGA_MODEL_MEM=<file> the GS memory of the model (4 MiB), for the unit test
 //               PS2_GS_FPGA_MODEL_STUCK=1   the model reads nothing from the ring (test of the fallback)
+//               PS2_GS_FPGA_MODEL_QW_NS=N   test: the model GS needs N ns for each quadword. GIF_RD_PTR
+//                                           and GIF_STATUS follow this time, the dump does not change
+//               PS2_GS_FPGA_MODEL_LOAD_NS=N test: each 64-bit load from the model memory takes N ns
+//                                           (the loads from device memory of the board, K67)
 //               PS2_GS_FPGA_VERBOSE=1       one line for each special event
 // ----------------------------------------------------------------------------------
 //  Copyright (c) 2026 by OHRZ
@@ -72,6 +76,7 @@ extern "C" {
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -118,7 +123,14 @@ void put64(std::uint8_t *p, std::uint64_t v) { std::memcpy(p, &v, 8); }
 // Model of the register block (PS2_GS_FPGA_MODEL): the ring is read at once, each GIF_WR_PTR write
 // gives a GIF record of path 3, each CSR RESET a RESET record of kind 1. The backend writes the
 // VSYNC records. The GS memory of the model stays zero (there is no drawing).
+// Test (PS2_GS_FPGA_MODEL_QW_NS): a GS that needs time. The model writes the dump at the GIF_WR_PTR write
+// as before, but GIF_RD_PTR and GIF_STATUS show a GS that reads one quadword in each qw_ns. Thus the
+// ring waits and the drain at the vsync of the backend take time, as on the board (O19).
 // ------------------------------------------------------------------------------------------------
+std::uint64_t now_ns() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 struct Model {
     std::FILE *file = nullptr;
     bool armed = false;  // false during the open sequence of the backend: no RESET record
@@ -134,6 +146,36 @@ struct Model {
         if (bytes) std::fwrite(payload, 1, bytes, file);
     }
     bool stuck = false;  // test: the model reads nothing from the ring (PS2_GS_FPGA_MODEL_STUCK=1)
+    std::uint64_t qw_ns = 0, load_ns = 0;  // test: PS2_GS_FPGA_MODEL_QW_NS, PS2_GS_FPGA_MODEL_LOAD_NS
+    struct Segment {
+        std::uint32_t start, qwc;  // ring offset in bytes, quadwords
+        std::uint64_t begin_ns;    // the model GS starts on the segment at this time
+    };
+    std::deque<Segment> pending;   // timed model: data that the model GS did not read
+    std::uint64_t done_ns = 0;     // timed model: end of the last segment
+    std::uint32_t timed_rd = 0;    // timed model: GIF_RD_PTR
+    void advance() {
+        const std::uint32_t size = regs[GS_REGS_OFF_GIF_SIZE / 4];
+        const std::uint64_t t = now_ns();
+        while (!pending.empty() && size) {
+            const Segment &s = pending.front();
+            const std::uint64_t read = t > s.begin_ns ? (t - s.begin_ns) / qw_ns : 0;
+            if (read < s.qwc) {
+                timed_rd = static_cast<std::uint32_t>((s.start + read * kQw) % size);
+                return;
+            }
+            timed_rd = static_cast<std::uint32_t>((s.start + static_cast<std::uint64_t>(s.qwc) * kQw) % size);
+            pending.pop_front();
+        }
+    }
+    void add_segment(std::uint32_t old_wr, std::uint32_t wr) {
+        const std::uint32_t size = regs[GS_REGS_OFF_GIF_SIZE / 4];
+        if (!gif_on || !size || wr >= size || wr % kQw || wr == old_wr) return;
+        const std::uint32_t qwc = ((wr + size - old_wr) % size) / kQw;
+        const std::uint64_t begin = std::max(now_ns(), done_ns);
+        pending.push_back(Segment{old_wr, qwc, begin});
+        done_ns = begin + qwc * qw_ns;
+    }
     void consume(std::uint32_t wr) {
         const std::uint32_t size = regs[GS_REGS_OFF_GIF_SIZE / 4];
         if (!gif_on || !size || wr >= size || wr % kQw || stuck) return;
@@ -148,8 +190,13 @@ struct Model {
         Model &m = *static_cast<Model *>(ctx);
         switch (off) {
         case GS_REGS_OFF_ID: return GS_REGS_ID_VALUE;
-        case GS_REGS_OFF_GIF_STATUS: return m.stuck && m.regs[GS_REGS_OFF_GIF_WR_PTR / 4] != m.rd ? 0 : GS_REGS_GIF_STATUS_IDLE;
-        case GS_REGS_OFF_GIF_RD_PTR: return m.rd;
+        case GS_REGS_OFF_GIF_STATUS:
+            if (m.qw_ns) m.advance();
+            return (m.stuck && m.regs[GS_REGS_OFF_GIF_WR_PTR / 4] != m.rd) || !m.pending.empty() ? 0 : GS_REGS_GIF_STATUS_IDLE;
+        case GS_REGS_OFF_GIF_RD_PTR:
+            if (!m.qw_ns || m.stuck) return m.rd;
+            m.advance();
+            return m.timed_rd;
         case GS_REGS_OFF_MEM_STATUS: return m.mem_status;
         case GS_REGS_OFF_DISP_STATUS: return 0;
         case GS_REGS_OFF_VSYNC_COUNT: return ++m.vsync;
@@ -165,10 +212,11 @@ struct Model {
         switch (off) {
         case GS_REGS_OFF_GIF_CTRL:
             m.gif_on = (v & GS_REGS_GIF_CTRL_ENABLE) != 0;
-            if (!m.gif_on) m.rd = 0;
+            if (!m.gif_on) m.rd = 0, m.timed_rd = 0, m.pending.clear();
             m.regs[off / 4] = v;
             break;
         case GS_REGS_OFF_GIF_WR_PTR:
+            if (m.qw_ns && !m.stuck) m.add_segment(m.regs[off / 4], v);
             m.regs[off / 4] = v;
             m.consume(v);
             break;
@@ -304,6 +352,7 @@ private:
     // statistics
     std::uint64_t n_qw_ = 0, n_held_ = 0, n_downloads_ = 0, n_copies_ = 0, n_frames_ = 0, n_drops_ = 0, n_gif_reset_open_ = 0;
     std::uint64_t n_compare_ = 0, n_compare_bad_ = 0, n_shown_ = 0;
+    std::uint64_t n_syncs_ = 0, n_read_bytes_ = 0;  // sync_memory calls, bytes of copy_from_ddr
 };
 
 Fpga::~Fpga() {
@@ -316,6 +365,8 @@ Fpga::~Fpga() {
                  static_cast<unsigned long long>(n_copies_), static_cast<unsigned long long>(n_frames_), static_cast<unsigned long long>(n_drops_),
                  static_cast<unsigned long long>(n_shown_), static_cast<unsigned long long>(n_gif_reset_open_),
                  static_cast<unsigned long long>(n_compare_), static_cast<unsigned long long>(n_compare_bad_));
+    std::fprintf(stderr, "[gs-fpga] read-back of the GS memory: %llu complete syncs, %.1f MiB from the memory region\n", static_cast<unsigned long long>(n_syncs_),
+                 static_cast<double>(n_read_bytes_) / 1048576.0);
     if (model_) Model::close(model_);  // also with a failed open: flush the dump
     gsfpga_close(&dev_);
     if (!model_) gsfpga_region_unmap(&region_);
@@ -389,6 +440,8 @@ bool Fpga::open() {
         gsfpga_region_init(&region_, model_memory_.data(), base, kRegion, 0);
         model_->ring = model_memory_.data() + kRingOffset;
         model_->stuck = os::env("PS2_GS_FPGA_MODEL_STUCK") == "1";
+        model_->qw_ns = env_u64("PS2_GS_FPGA_MODEL_QW_NS", 0);
+        model_->load_ns = env_u64("PS2_GS_FPGA_MODEL_LOAD_NS", 0);
         static const gsfpga_ops_t ops = {Model::read32, Model::write32, nullptr, nullptr, nullptr, nullptr, nullptr};
         r = gsfpga_open_ops(&dev_, &ops, model_);
     } else {
@@ -810,11 +863,17 @@ void Fpga::copy_from_ddr(std::uint8_t *memory, std::uint32_t first, std::uint32_
     bytes = std::min(bytes, kGsMem - first) & ~7u;
     const volatile std::uint64_t *s = reinterpret_cast<const volatile std::uint64_t *>(static_cast<const std::uint8_t *>(region_.virt) + first);
     std::uint64_t *d = reinterpret_cast<std::uint64_t *>(memory + first);
+    const std::uint64_t t0 = model_ && model_->load_ns ? now_ns() : 0;
     for (std::uint32_t i = 0; i < bytes / 8; ++i) d[i] = s[i];
+    n_read_bytes_ += bytes;
+    if (t0)  // test: the time of the loads from device memory, the thread stays busy as on the board
+        while (now_ns() - t0 < static_cast<std::uint64_t>(bytes / 8) * model_->load_ns) {
+        }
 }
 
 void Fpga::sync_memory(std::uint8_t *memory, std::uint32_t first, std::uint32_t bytes) {
     if (failed_) return;
+    ++n_syncs_;
     apply_pending_upload();
     if (drain() && flush()) copy_from_ddr(memory, first, bytes);
 }
