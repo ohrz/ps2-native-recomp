@@ -95,6 +95,12 @@ void resize_window(std::uint32_t width, std::uint32_t height);
 bool present();
 bool present(const DisplayRegs &regs);
 void start_thread();
+// Emulation thread, with the render thread: wait until the vector unit thread and the render thread have done all messages
+// that were posted before this call. Then they are idle until new messages come.
+void sync_render_thread();
+// Detach the GS backend (tap.hpp): the FPGA backend closes its device or model file and writes its statistics.
+// Call it after the emulation has stopped and the render thread is idle (a run with threads ends with std::_Exit).
+void close_backend();
 void flush_and_wait();
 void post_present();
 std::uint32_t present_frame();  // the emulation frame the picture that is being presented belongs to (drawing thread)

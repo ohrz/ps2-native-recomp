@@ -786,6 +786,9 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     while (!done.load())
         if (ps2::render_pending(false, pictures.empty() ? none : save, nullptr, 8.0) == ps2::Rendered::idle) ps2::wait_render_work(4);
     emulation.join();
+    // run() waited for the render thread (sync_render_thread), so this thread is idle now. std::_Exit below runs no
+    // destructors: close the GS backend here, as the exit of a run without threads does (the model file, the statistics).
+    ps2::close_graphics();
 #ifdef PS2_ALSA
     stop_alsa_sound();
 #endif

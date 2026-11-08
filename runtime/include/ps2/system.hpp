@@ -143,6 +143,8 @@ void resize_window(std::uint32_t width, std::uint32_t height);
 bool present_frame();
 void init_graphics();
 void start_render_thread();
+// After the end of a run with threads, on the render thread: detach the GS backend (PS2_GS=fpga), which closes its device or file.
+void close_graphics();
 void start_vu_thread();
 // The emulation thread is about to read or write the memory of VU1 itself: wait until the vector unit thread has done what was posted
 // to it (VIF1 packets, programs), as the console would have by then. Nothing happens without that thread or when it has nothing to do.

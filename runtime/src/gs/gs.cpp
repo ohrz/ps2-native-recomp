@@ -1359,6 +1359,17 @@ void flush_and_wait() {
 
 void start_thread() { queue::render().start(32u << 20); }
 
+std::atomic<std::uint32_t> g_render_fence{0};
+
+void sync_render_thread() {
+    if (!queue::active() || queue::role() != queue::Role::Emulation) return;
+    const std::uint32_t seen = g_render_fence.load();
+    queue::post(queue::kRenderFence, 0, 0, nullptr, 0);  // through the vector unit thread if it runs: it forwards the message in order
+    while (g_render_fence.load() == seen) queue::wait(g_render_fence, seen);
+}
+
+void close_backend() { tap::attach(nullptr); }
+
 std::uint32_t g_present_frame = 0;
 
 std::uint32_t present_frame() { return g_present_frame; }
@@ -1416,6 +1427,10 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             break;
         }
         case queue::kState: serve_state(payload); break;
+        case queue::kRenderFence:
+            g_render_fence.fetch_add(1);
+            queue::notify(g_render_fence);
+            break;
         case queue::kDownload: {
             std::uintptr_t target;
             std::memcpy(&target, payload, sizeof target);

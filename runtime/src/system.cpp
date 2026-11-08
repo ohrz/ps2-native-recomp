@@ -865,6 +865,10 @@ int run() {
         if (c.budget <= 0) refill(c);
         dispatch(c, 0, 0);
     }
+    // Headless run with threads (PS2_THREADS=1): the vector unit thread and the render thread do the rest of their messages
+    // first. Then the statistics below and the last picture (--frames-dir) are the same as in a run without threads, and
+    // the statistics do not read values that the other threads still write.
+    if (g_options.sync_pictures) gs::sync_render_thread();
     quick::finish();  // a quick save or a report that is still being written to the disk
     kernel::dump();
     iop::dump();
@@ -907,6 +911,7 @@ void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_windo
 bool present_frame() { return gs::present(); }
 void init_graphics() { gs::init(); }
 void start_render_thread() { gs::start_thread(); }
+void close_graphics() { gs::close_backend(); }
 void start_vu_thread() { gs::queue::vu().start(32u << 20); }
 
 void drain_vu_thread() {
