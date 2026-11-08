@@ -29,15 +29,31 @@ std::unique_ptr<Backend> g_backend;
 }
 
 bool g_registers = false;
+bool g_backend_draws = false;
 
 Backend *backend() { return g_backend.get(); }
 
 void attach(std::unique_ptr<Backend> b) {
     g_backend = std::move(b);
     g_registers = g_backend && g_backend->wants_registers();
+    g_backend_draws = g_backend && g_backend->draws();
 }
 
 void attach_from_environment() {
+    const std::string gs = os::env("PS2_GS");
+    if (gs == "fpga" || gs == "fpga-mirror") {
+#ifdef PS2_GS_FPGA
+        if (!os::env("PS2_GS_DUMP").empty()) std::fprintf(stderr, "[gs] PS2_GS_DUMP is not written: PS2_GS=%s uses the backend slot\n", gs.c_str());
+        if (auto fpga = make_fpga(gs == "fpga-mirror")) {
+            attach(std::move(fpga));
+            return;
+        }
+        std::fprintf(stderr, "[gs] PS2_GS=%s: the FPGA GS is not available, the CPU GS draws\n", gs.c_str());
+#else
+        std::fprintf(stderr, "[gs] PS2_GS=%s: this build has no FPGA GS (PS2_GS_FPGA_DIR), the CPU GS draws\n", gs.c_str());
+#endif
+        return;
+    }
     const std::string path = os::env("PS2_GS_DUMP");
     if (path.empty()) return;
     auto writer = dump::make_writer(path);

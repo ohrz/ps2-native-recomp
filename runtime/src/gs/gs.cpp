@@ -53,12 +53,13 @@ std::uint32_t g_finish_queued = 0;   // FINISH writes that came while an earlier
 std::uint64_t g_primitives = 0;
 constexpr std::uint64_t kFinishDelay = 1000; // EE cycles from the FINISH write to CSR.FINISH
 
+// cpu_raster(): the CPU GS draws. Not when the GPU draws alone, and not when the attached backend draws (tap.hpp, PS2_GS=fpga).
 #ifdef PS2_GPU
 bool gpu_on() { return gpu::mode() != gpu::Mode::off; }
-bool cpu_raster() { return gpu::mode() != gpu::Mode::primary; }
+bool cpu_raster() { return gpu::mode() != gpu::Mode::primary && !tap::g_backend_draws; }
 #else
 constexpr bool gpu_on() { return false; }
-constexpr bool cpu_raster() { return true; }
+bool cpu_raster() { return !tap::g_backend_draws; }
 #endif
 
 bool trace_display() {
@@ -1272,6 +1273,7 @@ bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32
         if (compare) g_gpu_frame.clear(), gpu::display(src, g_gpu_frame, gw, gh);
     }
 #endif
+    if (tap::g_backend_draws) tap::backend()->sync_memory(g_memory, 0, kMemorySize);  // the backend drew the picture (tap.hpp)
     rgba.resize(static_cast<std::size_t>(width) * height);
     for (std::uint32_t y = 0; y < height; ++y)
         for (std::uint32_t x = 0; x < width; ++x) {
@@ -1539,7 +1541,6 @@ std::string g_state_error;
 
 void render_state(ps2::state::Stream &s) {
     flush_and_wait();
-    if (s.loading() && tap::backend()) tap::backend()->state_loaded();  // the stream cannot carry the loaded state (tap.hpp)
     if (s.loading()) {
         // What was read back from the picture memory of the program that has run on is not the picture memory that is loaded now: the
         // copies kept to answer the next read (and the ranges that are read a frame late) start again, as in a program that was
@@ -1588,6 +1589,7 @@ void render_state(ps2::state::Stream &s) {
         gpu::read_state(vram, scale, clut);
     }
 #endif
+    if (s.saving() && tap::g_backend_draws) tap::backend()->sync_memory(g_memory, 0, kMemorySize);  // the backend drew it (tap.hpp)
     s.bytes(g_memory, kMemorySize);
     s.pod(scale);
     s.vec(vram);
@@ -1603,6 +1605,8 @@ void render_state(ps2::state::Stream &s) {
         gpu::write_state(vram, scale, clut);
     }
 #endif
+    // After the load: the stream cannot carry the loaded state (tap.hpp). A backend that draws takes GS memory and the registers from here.
+    if (s.loading() && tap::backend()) tap::backend()->state_loaded();
 }
 
 }

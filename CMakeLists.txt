@@ -111,6 +111,19 @@ endif()
 if(NOT WIN32 AND NOT EMSCRIPTEN)
     target_link_libraries(ps2runtime ${PS2_API} ${CMAKE_DL_LIBS})  # vu_live.cpp loads libraries with dlopen
 endif()
+# The FPGA GS of fpga-recomp (PS2_GS=fpga, runtime/src/gs/fpga.cpp), Linux only. PS2_GS_FPGA_DIR is the folder with gsfpga.c,
+# gsfpga.h, gs_drm.c and gs_drm.h (firmware/recomp/tools/gsfpga of fpga-recomp), PS2_GS_REGS_DIR the folder with
+# gs_regs.h (firmware/recomp/hdl/gs). Empty: the runtime has no FPGA GS, as before.
+set(PS2_GS_FPGA_DIR "" CACHE PATH "Folder of the gsfpga C library (fpga-recomp), empty: no FPGA GS")
+set(PS2_GS_REGS_DIR "${PS2_GS_FPGA_DIR}" CACHE PATH "Folder of gs_regs.h (fpga-recomp)")
+if(PS2_GS_FPGA_DIR AND NOT PS2_PREBUILT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    enable_language(C)
+    target_sources(ps2runtime PRIVATE runtime/src/gs/fpga.cpp "${PS2_GS_FPGA_DIR}/gsfpga.c" "${PS2_GS_FPGA_DIR}/gs_drm.c")
+    target_include_directories(ps2runtime PRIVATE "${PS2_GS_FPGA_DIR}" "${PS2_GS_REGS_DIR}")
+    target_compile_definitions(ps2runtime PRIVATE PS2_GS_FPGA)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ps2runtime ${PS2_API} Threads::Threads)
+endif()
 target_include_directories(ps2runtime ${PS2_API} "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 
 # the IOP thread manager tested through a synthetic module, no game needed: ninja ps2thbasetest

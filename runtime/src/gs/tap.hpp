@@ -10,7 +10,8 @@
 //               (TRXDIR 1), resets and the vertical blank with the display registers. A Backend
 //               gets this stream. The runtime sends it to the attached backend before its own
 //               CPU GS uses the data. Backends: the dump writer (PS2_GS_DUMP=<file>, dump.cpp),
-//               and later a GS in the FPGA. The model is GSInterface of paraLLEl-GS (read only).
+//               and the FPGA GS (PS2_GS=fpga, fpga.cpp). A backend that draws turns off the
+//               rasterizer of the CPU GS. The model is GSInterface of paraLLEl-GS (read only).
 //               The dump format is in docs/gs-dump.md.
 // ----------------------------------------------------------------------------------
 //  Copyright (c) 2026 by OHRZ
@@ -59,17 +60,33 @@ public:
     virtual void image(const std::uint8_t *data, std::uint32_t qwords) { (void)data, (void)qwords; }
     // A saved state replaced GS memory, registers and GIF paths. The stream does not contain that state.
     virtual void state_loaded() {}
+
+    // Optional: the backend draws in place of the CPU GS (PS2_GS=fpga). attach() then turns off the rasterizer, the IMAGE
+    // writes, the CLUT loads and the local copies of the CPU GS (cpu_raster() in gs.cpp). The GIF unpack and the registers of
+    // the CPU GS stay: the reads of GS memory (TRXDIR 1) and the saved states use them.
+    virtual bool draws() const { return false; }
+    // Only for a backend that draws: copy GS memory [first, first + bytes) into memory (4 MiB, the layout of gs::memory()).
+    // The GS calls it on the render side when it reads GS memory that it did not draw itself: the display (--frames-dir) and
+    // a saved state. The backend makes the source range of a TRXDIR 1 read current itself, at its place in the GIF stream.
+    virtual void sync_memory(std::uint8_t *memory, std::uint32_t first, std::uint32_t bytes) { (void)memory, (void)first, (void)bytes; }
 };
 
 // true when the attached backend wants the register writes (attach sets it); the GS reads it on each register write
 extern bool g_registers;
+// true when the attached backend draws (attach sets it from Backend::draws); the CPU GS then does not draw
+extern bool g_backend_draws;
 
 // The attached backend, or nullptr. Only one backend at a time. Attach it before the render and VU threads start:
 // the GS reads the pointer and g_registers without a lock.
 Backend *backend();
 void attach(std::unique_ptr<Backend> b);
-// Attaches the dump writer if the environment has PS2_GS_DUMP=<file>. gs::init calls it one time.
+// Attaches the dump writer if the environment has PS2_GS_DUMP=<file>, or the FPGA GS if it has PS2_GS=fpga or
+// PS2_GS=fpga-mirror (a build with PS2_GS_FPGA, fpga.cpp). gs::init calls it one time.
 void attach_from_environment();
+#ifdef PS2_GS_FPGA
+// The FPGA GS of fpga-recomp (fpga.cpp). mirror: the CPU GS draws too, the FPGA GS gets the same stream. nullptr on an error.
+std::unique_ptr<Backend> make_fpga(bool mirror);
+#endif
 // The values of a Vsync record now. Call it on the emulation thread: it owns the display registers.
 Vsync vsync_now();
 
