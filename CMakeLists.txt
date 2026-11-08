@@ -138,6 +138,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2displaylinestest PRIVATE synchronization)
     endif()
+    # replay of a GS dump (PS2_GS_DUMP, docs/gs-dump.md) with the CPU GS, no game needed: ninja ps2gsreplay
+    add_executable(ps2gsreplay EXCLUDE_FROM_ALL host/gs_replay.cpp)
+    target_include_directories(ps2gsreplay PRIVATE runtime/src)
+    target_link_libraries(ps2gsreplay PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2gsreplay PRIVATE synchronization)
+    endif()
 endif()
 
 set(PS2_WGPU_DIR "${CMAKE_SOURCE_DIR}/third_party/wgpu-native" CACHE PATH "wgpu-native release folder")
