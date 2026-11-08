@@ -128,7 +128,7 @@ void install_cdvd() {
         }
         std::vector<std::uint8_t> data(static_cast<std::size_t>(j.b) * disc::kSector);
         disc::read(j.a, j.b, data.data());
-        for (std::size_t i = 0; i < data.size(); ++i) write8(j.c + static_cast<std::uint32_t>(i), data[i]);
+        write_bytes(j.c, data.data(), data.size());
         finish_read();
     });
     register_hle_library("cdvdman", 0x0101);
@@ -213,7 +213,7 @@ void install_cdvd() {
         if (!g_st.active || sectors == 0 || (dst & 0x1FFFFFFFu) >= kRamSize) { c.r[2] = 0; return; }
         std::vector<std::uint8_t> data(static_cast<std::size_t>(sectors) * disc::kSector);
         disc::read(g_st.position, sectors, data.data());
-        for (std::size_t i = 0; i < data.size(); ++i) write8(dst + static_cast<std::uint32_t>(i), data[i]);
+        write_bytes(dst, data.data(), data.size());
         g_st.position += sectors;
         c.r[2] = sectors;
     });

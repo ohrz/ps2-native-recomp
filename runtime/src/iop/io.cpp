@@ -156,7 +156,7 @@ void install_io() {
         if (size > kRamSize) { bad_span("ioman read", arg(c, 1), size, "cut to 2 MiB"); size = kRamSize; }
         std::vector<std::uint8_t> buffer(size);
         const int n = io::read(static_cast<int>(arg(c, 0)), buffer.data(), size);
-        for (int i = 0; i < n; ++i) write8(arg(c, 1) + static_cast<std::uint32_t>(i), buffer[static_cast<std::size_t>(i)]);
+        if (n > 0) write_bytes(arg(c, 1), buffer.data(), static_cast<std::size_t>(n));
         c.r[2] = static_cast<std::uint32_t>(n);
     });
     def("ioman", 7, "write", [](Cpu &c) {

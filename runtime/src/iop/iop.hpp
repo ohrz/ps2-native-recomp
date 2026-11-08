@@ -57,6 +57,8 @@ std::uint32_t read32(std::uint32_t a);
 void write8(std::uint32_t a, std::uint8_t v);
 void write16(std::uint32_t a, std::uint16_t v);
 void write32(std::uint32_t a, std::uint32_t v);
+// The same stores as write8 for each byte of data, in one copy when the range is plain RAM and no watch is on
+void write_bytes(std::uint32_t a, const std::uint8_t *data, std::size_t n);
 // PS2_WATCH_IOP (hw.cpp): the library functions that write memory on the IOP's behalf say so here
 void watch_copy(const char *what, std::uint32_t dst, std::uint32_t src, std::uint32_t bytes, std::uint32_t caller);
 

@@ -72,6 +72,16 @@ void write8(std::uint32_t a, std::uint8_t v) {
     hw::write(p, v, 1);
 }
 
+void write_bytes(std::uint32_t a, const std::uint8_t *data, std::size_t n) {
+    const std::uint32_t p = phys(a);
+    // No wrap of the segment bits, the range is in RAM and does not cross the end of the mirror: write8 stores the same bytes.
+    if (!g_watch_hi && n && std::uint64_t{p} + n <= 0x00800000u && std::uint64_t{p & (kRamSize - 1)} + n <= kRamSize) {
+        std::memcpy(g_ram + (p & (kRamSize - 1)), data, n);
+        return;
+    }
+    for (std::size_t i = 0; i < n; ++i) write8(a + static_cast<std::uint32_t>(i), data[i]);
+}
+
 void write16(std::uint32_t a, std::uint16_t v) {
     const std::uint32_t p = phys(a);
     if (g_watch_hi) watch_store(p, 2, v);
