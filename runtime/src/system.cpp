@@ -947,6 +947,7 @@ void run_vu_thread() {
                 g_vu_fence.fetch_add(1);
                 gs::queue::notify(g_vu_fence);
                 break;
+            case gs::queue::kVu1Start: vu::start_from_ee(h.arg0); break;
             default: gs::queue::render().post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes); break;
             }
             in.pop(h);

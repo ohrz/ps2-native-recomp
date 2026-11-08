@@ -19,5 +19,7 @@ void set_tops(std::uint32_t top, std::uint32_t itop);
 void code_changed(int unit);
 Vu0Regs &regs(int unit);
 std::uint64_t interpreted_calls();
+// ctc2 to CMSAR1: VU1 starts at this microprogram address (in 64-bit instructions). cop.cpp, on the thread that runs VU1.
+void start_from_ee(std::uint32_t address);
 
 }

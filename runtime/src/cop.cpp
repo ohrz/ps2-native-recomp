@@ -77,12 +77,21 @@ std::uint32_t g_vi24 = 0;
 // the VIF1 is doing; the EE does not wait for it.
 void start_vu1(std::uint32_t address) {
     if (gs::queue::vu_active()) {
-        // VU1 runs on its own thread and takes its work from the VIF1 queue, so the start goes through
-        // it as a MSCAL (which also latches TOP/ITOP, unlike the real start).
-        alignas(16) const std::uint32_t mscal[4] = {(0x14u << 24) | address, 0, 0, 0};
-        vif::transfer(1, reinterpret_cast<const std::uint8_t *>(mscal), 1);
+        // VU1 runs on its own thread. The start goes to that thread as its own message (kVu1Start), after the VIF1 data
+        // that came before it. The thread then calls vu::start_from_ee, the same start as below. The VIF1 copies on the
+        // two threads stay as they are: a MSCAL in their place latched TOP and ITOP and toggled DBF, which a run without
+        // the thread does not do (PS2_THREADS, exact result).
+        gs::queue::vu().post(gs::queue::kVu1Start, address, 0, nullptr, 0);
         return;
     }
+    vu::start_from_ee(address);
+}
+
+}
+
+namespace vu {
+
+void start_from_ee(std::uint32_t address) {
     // The EE writes the microprogram memory directly, which the VIF's MPG upload would have announced.
     vu::code_changed(1);
     // The console lets a program without an E bit (garbage, or an empty memory) run forever beside the EE;
