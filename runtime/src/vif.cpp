@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #if defined(__SSE4_1__)
@@ -256,6 +257,42 @@ void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std:
     std::uint32_t cycle = 0;
     for (std::uint32_t n = 0; n < num; ++n) {
         _mm_storeu_si128(reinterpret_cast<__m128i *>(mem + static_cast<std::size_t>(addr & mask) * 16), unpack_element<Bits, Components, Usn>(bytes + n * stride));
+        ++addr;
+        if (++cycle >= wl) {
+            addr += skip;
+            cycle = 0;
+        }
+    }
+}
+#elif defined(__aarch64__)
+// The same as the SSE4.1 version above and the scalar version below, with vector types of the compiler: one load of the element
+// (exactly its bytes), one widening (SXTL or UXTL) and one 16-byte store, instead of one load and one store for each word.
+template <std::uint32_t Bits, std::uint32_t Components, bool Usn>
+__attribute__((always_inline)) inline void unpack_element(std::uint8_t *to, const std::uint8_t *p) {
+    typedef std::uint32_t u4 __attribute__((vector_size(16)));
+    using Lane = std::conditional_t<Bits == 32, std::uint32_t, std::conditional_t<Bits == 16, std::conditional_t<Usn, std::uint16_t, std::int16_t>,
+                                                                                 std::conditional_t<Usn, std::uint8_t, std::int8_t>>>;
+    typedef Lane l4 __attribute__((vector_size(4 * sizeof(Lane))));
+    l4 raw{};
+    std::memcpy(&raw, p, Components * sizeof(Lane));
+    u4 wide;
+    if constexpr (Bits == 32) wide = raw;
+    else wide = (u4)__builtin_convertvector(raw, std::int32_t __attribute__((vector_size(16))));
+    if constexpr (Components == 1) wide = __builtin_shufflevector(wide, wide, 0, 0, 0, 0);
+    else if constexpr (Components == 2) wide = __builtin_shufflevector(wide, wide, 0, 1, 0, 1);
+    std::memcpy(to, &wide, 16);  // a three-component element has w = 0 from raw{}
+}
+
+template <std::uint32_t Bits, std::uint32_t Components, bool Usn>
+void unpack_fast(std::uint8_t *mem, std::uint32_t mask, std::uint32_t addr, std::uint32_t wl, std::uint32_t skip, const std::uint8_t *bytes, std::uint32_t num) {
+    constexpr std::size_t stride = static_cast<std::size_t>(Components) * Bits / 8;
+    if (skip == 0) {
+        for (std::uint32_t n = 0; n < num; ++n) unpack_element<Bits, Components, Usn>(mem + static_cast<std::size_t>((addr + n) & mask) * 16, bytes + n * stride);
+        return;
+    }
+    std::uint32_t cycle = 0;
+    for (std::uint32_t n = 0; n < num; ++n) {
+        unpack_element<Bits, Components, Usn>(mem + static_cast<std::size_t>(addr & mask) * 16, bytes + n * stride);
         ++addr;
         if (++cycle >= wl) {
             addr += skip;
