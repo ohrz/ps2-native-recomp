@@ -4,6 +4,13 @@
 #include "fpu.hpp"
 
 #include <cstdint>
+#include <cstring>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace ps2::vu {
 
@@ -17,7 +24,8 @@ inline void apply(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
     if (fd) v.vf[fd] = r;
 }
 
-inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
+// The MAC flags of the lanes in dest: zero (bits 0-3), sign (bits 4-7) and overflow (bits 12-15). Lane x is bit 3 of a nibble.
+inline std::uint32_t mac_value_generic(const Reg128 &r, unsigned dest) {
     std::uint32_t mac = 0;
     for (int i = 0; i < 4; ++i) {
         if (!lane(dest, i)) continue;
@@ -27,6 +35,39 @@ inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
         if (x & 0x80000000u) mac |= 1u << (bit + 4);
         if ((x & 0x7FFFFFFFu) == 0x7FFFFFFFu) mac |= 1u << (bit + 12);
     }
+    return mac;
+}
+
+// The same value as mac_value_generic for all inputs, with vector compares and no loop over the lanes
+// (tests/vu_flags.cpp compares the two).
+#if defined(__SSE2__)
+inline constexpr std::uint8_t kMacReverse4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+inline __attribute__((always_inline)) std::uint32_t mac_value(const Reg128 &r, unsigned dest) {
+    __m128i x;
+    std::memcpy(&x, &r, 16);
+    const unsigned zero = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128()))));
+    const unsigned sign = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(x)));
+    const unsigned over = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7FFFFFFF)))));
+    return (kMacReverse4[zero] & dest) | ((kMacReverse4[sign] & dest) << 4) | ((kMacReverse4[over] & dest) << 12);
+}
+#elif defined(__aarch64__)
+inline __attribute__((always_inline)) std::uint32_t mac_value(const Reg128 &r, unsigned dest) {
+    uint32x4_t x;
+    std::memcpy(&x, &r, 16);
+    // Each lane gets its flag bits at the MAC positions. The lanes have no common bits, thus the sum of the lanes is their OR.
+    static constexpr std::uint32_t kZero[4] = {0x8u, 0x4u, 0x2u, 0x1u}, kSign[4] = {0x80u, 0x40u, 0x20u, 0x10u}, kOver[4] = {0x8000u, 0x4000u, 0x2000u, 0x1000u};
+    const uint32x4_t zero = vandq_u32(vceqzq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u))), vld1q_u32(kZero));
+    const uint32x4_t sign = vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(x), 31)), vld1q_u32(kSign));
+    const uint32x4_t over = vandq_u32(vceqq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7FFFFFFFu)), vld1q_u32(kOver));
+    const std::uint32_t all = vaddvq_u32(vorrq_u32(vorrq_u32(zero, sign), over));
+    return all & (dest | (dest << 4) | (dest << 12));
+}
+#else
+inline std::uint32_t mac_value(const Reg128 &r, unsigned dest) { return mac_value_generic(r, dest); }
+#endif
+
+inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
+    const std::uint32_t mac = mac_value(r, dest);
     v.mac = mac;
     std::uint32_t status = v.status & 0xFF0u;
     if (mac & 0x000Fu) status |= 0x1u;
@@ -35,6 +76,109 @@ inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
     status |= (status & 0xFu) << 6;
     v.status = (status & ~0x30u) | (v.status & 0x30u);
 }
+
+// Macro mode (COP2) arithmetic with four lanes at a time. The result is the same as fp::add and fp::mul (the
+// truncating adder and multiplier of the console) for each lane and each input, but there are no branches that
+// depend on the data. tests/vu_macro_simd.cpp compares the two on special and random inputs.
+// Only AVX2 and AArch64 use it: these have a shift with a different count for each lane.
+#if defined(__AVX2__) || defined(__aarch64__)
+#define PS2_VU_MACRO_SIMD 1
+namespace simd {
+
+typedef std::uint32_t u4 __attribute__((vector_size(16)));
+typedef std::int32_t i4 __attribute__((vector_size(16)));
+typedef std::uint64_t u4w __attribute__((vector_size(32)));
+typedef float f4 __attribute__((vector_size(16)));
+
+#define PS2_VU_SIMD_INLINE inline __attribute__((always_inline))
+
+PS2_VU_SIMD_INLINE u4 load(const Reg128 &r) {
+    u4 v;
+    std::memcpy(&v, &r, 16);
+    return v;
+}
+PS2_VU_SIMD_INLINE Reg128 to_reg(u4 v) {
+    Reg128 r;
+    std::memcpy(&r, &v, 16);
+    return r;
+}
+PS2_VU_SIMD_INLINE u4 splat(std::uint32_t x) { return u4{x, x, x, x}; }
+PS2_VU_SIMD_INLINE u4 sel(i4 mask, u4 yes, u4 no) { return ((u4)mask & yes) | (~(u4)mask & no); }
+// All bits of a lane set for each lane in dest (x is bit 3)
+PS2_VU_SIMD_INLINE i4 dest_mask(unsigned dest) {
+    const u4 d = splat(dest) & u4{8u, 4u, 2u, 1u};
+    return d != 0u;
+}
+
+// The count of leading zero bits, for 0 < x < 2^25
+PS2_VU_SIMD_INLINE u4 clz25(u4 x) {
+#if defined(__aarch64__)
+    return vclzq_u32(x);
+#else
+    // Below 2^24 the conversion to float is exact and its exponent is the position of the highest bit.
+    const f4 f = __builtin_convertvector((i4)x, f4);
+    const u4 lz = 158u - ((u4)f >> 23);
+    return sel(x >= 0x01000000u, splat(7u), lz);
+#endif
+}
+
+// fp::pack for each lane: e above 255 gives the largest magnitude, e of 0 or below gives a zero with the sign
+PS2_VU_SIMD_INLINE u4 pack(u4 sign, i4 e, u4 m) {
+    const u4 normal = sign | ((u4)e << 23) | (m & 0x7FFFFFu);
+    return sel(e > 255, sign | 0x7FFFFFFFu, sel(e <= 0, sign, normal));
+}
+
+PS2_VU_SIMD_INLINE u4 flush(u4 x) { return sel((x & 0x7F800000u) == 0u, x & 0x80000000u, x); }
+
+// fp::add for each lane
+PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
+    a = flush(a);
+    b = flush(b);
+    const u4 aa = a & 0x7FFFFFFFu, ba = b & 0x7FFFFFFFu;
+    const i4 swap = (i4)ba > (i4)aa;
+    const u4 hi = sel(swap, b, a), lo = sel(swap, a, b);
+    const u4 ha = hi & 0x7FFFFFFFu, la = lo & 0x7FFFFFFFu;
+    const i4 e = (i4)(ha >> 23);
+    const u4 diff = (u4)(e - (i4)(la >> 23));
+    const u4 ma = ((ha & 0x7FFFFFu) | 0x800000u) << 1;
+    // fp::add takes 0 for a difference above 25. Here the shift does it: the operand has 25 bits.
+    const u4 mb = (((la & 0x7FFFFFu) | 0x800000u) << 1) >> __builtin_elementwise_min(diff, splat(31u));
+    const i4 opposite = ((hi ^ lo) & 0x80000000u) != 0u;
+    // different signs: subtract and move the highest bit to bit 24
+    const u4 ms = ma - mb;
+    const u4 shift = __builtin_elementwise_min(clz25(ms), splat(31u)) - 7u;
+    const u4 msn = ms << (shift & 31u);
+    const i4 es = e - (i4)shift;
+    // same signs: add, a carry moves the result one bit to the right
+    const u4 md = ma + mb;
+    const i4 carry = (md & 0x2000000u) != 0u;
+    const u4 mdn = sel(carry, md >> 1, md);
+    const i4 ed = e - carry;
+    u4 r = pack(hi & 0x80000000u, (i4)sel(opposite, (u4)es, (u4)ed), sel(opposite, msn, mdn) >> 1);
+    r = sel(opposite & (ms == 0u), splat(0u), r);
+    r = sel(aa == 0u, b, r);
+    return sel(ba == 0u, sel(aa != 0u, a, a & b), r);
+}
+
+PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4(a, b ^ 0x80000000u); }
+
+// fp::mul for each lane
+PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
+    const u4 sign = (a ^ b) & 0x80000000u;
+    const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+    const u4w m = __builtin_convertvector((a & 0x7FFFFFu) | 0x800000u, u4w) * __builtin_convertvector((b & 0x7FFFFFu) | 0x800000u, u4w);
+    // The product has 47 or 48 bits. t has 24 or 25 bits, a 25-bit t is the case "m >> 47" of fp::mul.
+    const u4 t = __builtin_convertvector(m >> 23, u4);
+    const i4 top = t >= 0x01000000u;
+    const i4 e = (i4)(ea + eb) - 127 - top;
+    const u4 r = pack(sign, e, sel(top, t >> 1, t));
+    return sel((ea == 0u) | (eb == 0u), sign, r);
+}
+
+#undef PS2_VU_SIMD_INLINE
+
+}  // namespace simd
+#endif
 
 template <typename F>
 inline void arith(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
@@ -54,6 +198,81 @@ inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
     v.acc = r;
 }
 
+#if defined(PS2_VU_MACRO_SIMD)
+// The result goes into the lanes of dest of fd (of ACC), the flags come from the lanes of dest. The inputs are read
+// before the write, as in arith: fd can be one of the sources.
+inline void arith4(Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
+    const Reg128 r = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd])));
+    macro_flags(v, r, dest);
+    if (fd) v.vf[fd] = r;
+}
+inline void arith4_acc(Vu0Regs &v, unsigned dest, simd::u4 value) {
+    const Reg128 r = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.acc)));
+    macro_flags(v, r, dest);
+    v.acc = r;
+}
+inline simd::u4 vf4(const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
+// One copy of each instruction for the whole program: the generated units call them at about 16000 places.
+#define PS2_VU_MACRO_OP inline __attribute__((noinline))
+
+PS2_VU_MACRO_OP void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::add4(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::add4(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::sub4(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::sub4(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::mul4(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::mul4(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    arith4(v, dest, fd, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    arith4(v, dest, fd, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+}
+PS2_VU_MACRO_OP void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    arith4(v, dest, fd, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    arith4(v, dest, fd, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+}
+inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
+}
+inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], t); });
+}
+inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], v.vf[ft].w[i]); });
+}
+inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
+}
+
+PS2_VU_MACRO_OP void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::add4(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::add4(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::sub4(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::sub4(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::mul4(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::mul4(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    arith4_acc(v, dest, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    arith4_acc(v, dest, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+}
+PS2_VU_MACRO_OP void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    arith4_acc(v, dest, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    arith4_acc(v, dest, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+}
+
+// ACC.xyz = fs.yzx * ft.zxy, ACC.w stays. OPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy, fd.w stays.
+inline simd::u4 outer4(const Vu0Regs &v, unsigned fs, unsigned ft) {
+    const simd::u4 s = vf4(v, fs), t = vf4(v, ft);
+    return simd::mul4(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3));
+}
+PS2_VU_MACRO_OP void opmula(Vu0Regs &v, unsigned fs, unsigned ft) { arith4_acc(v, 14u, outer4(v, fs, ft)); }
+PS2_VU_MACRO_OP void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { arith4(v, 14u, fd, simd::sub4(simd::load(v.acc), outer4(v, fs, ft))); }
+#else
 inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
@@ -145,6 +364,8 @@ inline void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
     macro_flags(v, r, 14u);
     if (fd) v.vf[fd] = r;
 }
+
+#endif
 
 inline void abs(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
     apply(v, dest, ft, [&](int i) { return v.vf[fs].w[i] & fp::kAbs; });

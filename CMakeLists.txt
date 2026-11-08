@@ -236,6 +236,9 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2talestest PRIVATE synchronization)
     endif()
+    # the COP2 macro arithmetic with four lanes and the vector MAC flags against the scalar code, no game needed: ninja ps2vumacrotest
+    add_executable(ps2vumacrotest EXCLUDE_FROM_ALL tests/vu_macro_simd.cpp)
+    target_include_directories(ps2vumacrotest PRIVATE runtime/include)
     # an UNPACK with CL 0 (or before any STCYCL) takes its data and the stream stays in step, no game needed: ninja ps2viftest
     add_executable(ps2viftest EXCLUDE_FROM_ALL tests/vif_cycle.cpp)
     target_include_directories(ps2viftest PRIVATE runtime/src)

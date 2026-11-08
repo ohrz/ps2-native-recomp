@@ -721,6 +721,26 @@ PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     status |= (status & 0xFu) << 6;
     r.status = (status & ~0x30u) | (r.status & 0x30u);
 }
+#elif defined(__aarch64__)
+// The same flags as the version above. Two lanes or more: vector compares (vu::mac_value), no lane moves to the integer
+// registers. One lane (dest is a constant in the compiled programs): the scalar version, it has fewer instructions.
+PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
+    Reg128 uf;
+    std::memcpy(&uf, &v, 16);
+    if (__builtin_popcount(dest) < 2) {
+        flags(r, uf, dest);
+        return;
+    }
+    const std::uint32_t mac = vu::mac_value(uf, dest);
+    r.mac = mac;
+    std::uint32_t status = r.status & 0xFF0u;
+    if (mac & 0x000Fu) status |= 0x1u;
+    if (mac & 0x00F0u) status |= 0x2u;
+    if (mac & 0x0F00u) status |= 0x4u;
+    if (mac & 0xF000u) status |= 0x8u;
+    status |= (status & 0xFu) << 6;
+    r.status = (status & ~0x30u) | (r.status & 0x30u);
+}
 #else
 PS2_VU_INLINE void flags(Vu0Regs &r, v4u v, unsigned dest) {
     Reg128 uf;
