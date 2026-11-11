@@ -13,5 +13,8 @@ struct Probe {
 };
 extern Probe g_probe;
 void draw(const State &s, const Vertex *v, int count);
+// PS2_GS_PIXSTAT=1: count the primitives and the pixels (inside the scissor, before the tests) of each class
+// (point, line, triangle, sprite) x (texture, bilinear) x (alpha blend). stats() of gs.cpp prints the table.
+void pixel_stats();
 
 }

@@ -1539,6 +1539,7 @@ void stats() {
 #ifdef PS2_GPU
     gpu::stats();
 #endif
+    raster::pixel_stats();
     std::fprintf(stderr, "[gs] %llu primitives drawn, register writes:", static_cast<unsigned long long>(g_primitives));
     for (int r = 0; r < 128; ++r)
         if (g_writes[r]) std::fprintf(stderr, " %02X:%llu", r, static_cast<unsigned long long>(g_writes[r]));

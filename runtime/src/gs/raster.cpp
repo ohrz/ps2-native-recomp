@@ -280,7 +280,14 @@ const char *shade(const Setup &s, int x, int y, const Attr &at) {
     return write_fb ? "drawn" : "alpha test failed, depth only";
 }
 
+// PS2_GS_PIXSTAT: class of the current primitive (see raster.hpp)
+bool g_pix_on = false;
+int g_pix_cls = 0;
+std::uint64_t g_pix[4][3][2] = {};
+std::uint64_t g_pix_prims[4][3][2] = {};
+
 void plot(const Setup &s, int x, int y, const Attr &at) {
+    if (g_pix_on) [[unlikely]] ++g_pix[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
     if (g_probe.on) [[unlikely]] {
         static const char *spec = std::getenv("PS2_TRACE_PIXEL");
         static const int px = spec ? std::atoi(spec) : -1, py = spec && std::strchr(spec, ',') ? std::atoi(std::strchr(spec, ',') + 1) : -1;
@@ -483,8 +490,28 @@ Probe g_probe;
 
 void reset() {}
 
+void pixel_stats() {
+    if (!g_pix_on) return;
+    static const char *cls[4] = {"point", "line", "triangle", "sprite"};
+    static const char *tex[3] = {"no texture", "texture nearest", "texture bilinear"};
+    for (int c = 0; c < 4; ++c)
+        for (int t = 0; t < 3; ++t)
+            for (int a = 0; a < 2; ++a)
+                if (g_pix_prims[c][t][a])
+                    std::fprintf(stderr, "[gs-pixstat] %-8s %-16s %-8s primitives %10llu pixels %12llu\n", cls[c], tex[t],
+                                 a ? "blend" : "no blend", static_cast<unsigned long long>(g_pix_prims[c][t][a]),
+                                 static_cast<unsigned long long>(g_pix[c][t][a]));
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     const Setup s = make_setup(st);
+    static const bool pix_env = [] { const char *e = std::getenv("PS2_GS_PIXSTAT"); return e && *e == '1'; }();
+    if (pix_env) [[unlikely]] {
+        g_pix_on = true;
+        const unsigned p = st.prim & 7u;
+        g_pix_cls = p == 0 ? 0 : p <= 2 ? 1 : p <= 5 ? 2 : 3;
+        ++g_pix_prims[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
+    }
     switch (st.prim & 7u) {
     case 0: {
         const Attr a = attr_of(s, v[0]);
