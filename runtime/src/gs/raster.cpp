@@ -467,6 +467,56 @@ Attr lerp3(const Attr &a, const Attr &b, const Attr &c, float wa, float wb, floa
     return r;
 }
 
+// PS2_GS_TRI_FIXED=1 (or VB,PF,DB,CF,RB): integer model of the attribute path of a triangle. It is the reference of the
+// DDA lanes of the FPGA GS (fpga-recomp PLAN_PERFROMANCE S5). The coverage does not change. Only integer operations
+// follow, thus hardware can give the same bits. X, Y are the vertex positions minus XYOFFSET in 1/16 pixel.
+//   A  = (X1 - X0) * (Y2 - Y0) - (X2 - X0) * (Y1 - Y0)         area, not 0
+//   n  = number of bits of |A|,  R = floor(2^(RB + n - 1) / |A|)   reciprocal, RB = 24, 2^(RB - 1) < R <= 2^RB
+// Each attribute c (integers c0, c1, c2, F fraction bits) is a plane:
+//   NX = (c0 - c2) * (Y1 - Y2) + (c1 - c2) * (Y2 - Y0),   NY = (c0 - c2) * (X2 - X1) + (c1 - c2) * (X0 - X2)
+//   DX = round(sign(A) * NX * R / 2^(RB + n - 1 - F - 4)),  DY the same with NY        (step for one pixel)
+//   O  = c2 * 2^F + floor((DX * (16 * minx - X2) + DY * (16 * miny - Y2)) / 16)       (value at the pixel minx, miny)
+//   value(x, y) = O + (x - minx) * DX + (y - miny) * DY                                (hardware: one add for each pixel)
+// A value that is the same at the three vertices has DX = DY = 0, thus it is exact (see lerp3).
+//   Colour, fog: F = CF (12). The pixel value is floor(value / 2^F), clamped to 0..255.
+//   Z:           F = 16. The pixel value is floor(value / 2^16), clamped to 0..2^32 - 1.
+//   U, V (FST):  F = CF. The coordinate with 8 fraction bits is floor(value / 2^(F - 4)).
+//   S, T, Q:     2^ex is the first power of 2 above the largest of the 9 absolute values. c = trunc(value * 2^(VB - ex)),
+//                VB = 24. F = PF (12). The divider uses floor(value / 2^(VB + PF - DB)), DB = 24, a Q of 0 becomes 1:
+//                U = floor(S * 2^(TW + 8) / Q), V = floor(T * 2^(TH + 8) / Q)          (texel coordinate, 8 fraction bits)
+struct TriFixed {
+    bool on = false;
+    int vb = 24, pf = 12, db = 24, cf = 12, rb = 24;
+};
+const TriFixed &tri_fixed() {
+    static const TriFixed f = [] {
+        TriFixed r;
+        if (const char *e = std::getenv("PS2_GS_TRI_FIXED")) {
+            r.on = true;
+            if (std::strchr(e, ',')) std::sscanf(e, "%d,%d,%d,%d,%d", &r.vb, &r.pf, &r.db, &r.cf, &r.rb);
+            if (r.vb < 8 || r.vb > 40 || r.pf < 0 || r.pf > 20 || r.db < 4 || r.db > r.vb + r.pf || r.cf < 4 || r.cf > 24 || r.rb < 8 || r.rb > 40)
+                r.on = false;
+        }
+        return r;
+    }();
+    return f;
+}
+using I128 = __int128;
+struct Plane {
+    std::int64_t o, dx, dy;
+    std::int64_t at(int x, int y) const { return o + x * dx + y * dy; }
+};
+// arithmetic shift right with the round to the nearest integer (sh > 0), or a shift left
+std::int64_t shr_round(I128 v, int sh) {
+    if (sh <= 0) return static_cast<std::int64_t>(v << -sh);
+    return static_cast<std::int64_t>((v + (static_cast<I128>(1) << (sh - 1))) >> sh);
+}
+std::int64_t floor_div(I128 n, std::int64_t d) {
+    I128 q = n / d;
+    if ((n % d != 0) && ((n < 0) != (d < 0))) --q;
+    return static_cast<std::int64_t>(q);
+}
+
 void triangle(const Setup &s, const Vertex *v) {
     const float x0 = (static_cast<float>(v[0].x) - static_cast<float>(s.ofx)) / 16.0f, y0 = (static_cast<float>(v[0].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x1 = (static_cast<float>(v[1].x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(v[1].y) - static_cast<float>(s.ofy)) / 16.0f;
@@ -490,6 +540,49 @@ void triangle(const Setup &s, const Vertex *v) {
     const float inv = 1.0f / area;
     const float sg = area > 0.0f ? 1.0f : -1.0f;
     const auto edge_in = [](float e, float gx, float gy) { return e > 0.0f || (e == 0.0f && (gx > 0.0f || (gx == 0.0f && gy > 0.0f))); };
+    // integer planes (PS2_GS_TRI_FIXED)
+    const TriFixed &tf = tri_fixed();
+    Plane pr{}, pg{}, pb{}, pa{}, pf{}, pz{}, ps{}, pt{}, pq{};
+    if (tf.on) [[unlikely]] {
+        const std::int64_t X0 = static_cast<std::int64_t>(v[0].x) - s.ofx, Y0 = static_cast<std::int64_t>(v[0].y) - s.ofy;
+        const std::int64_t X1 = static_cast<std::int64_t>(v[1].x) - s.ofx, Y1 = static_cast<std::int64_t>(v[1].y) - s.ofy;
+        const std::int64_t X2 = static_cast<std::int64_t>(v[2].x) - s.ofx, Y2 = static_cast<std::int64_t>(v[2].y) - s.ofy;
+        const std::int64_t A = (X1 - X0) * (Y2 - Y0) - (X2 - X0) * (Y1 - Y0);
+        const std::uint64_t absa = static_cast<std::uint64_t>(A < 0 ? -A : A);
+        const int n = 64 - __builtin_clzll(absa);
+        const std::int64_t R = static_cast<std::int64_t>((static_cast<I128>(1) << (tf.rb + n - 1)) / absa);
+        const std::int64_t ox = 16 * static_cast<std::int64_t>(minx) - X2, oy = 16 * static_cast<std::int64_t>(miny) - Y2;
+        const auto plane = [&](std::int64_t c0, std::int64_t c1, std::int64_t c2, int f) {
+            const std::int64_t nx = (c0 - c2) * (Y1 - Y2) + (c1 - c2) * (Y2 - Y0), ny = (c0 - c2) * (X2 - X1) + (c1 - c2) * (X0 - X2);
+            const int sh = tf.rb + n - 1 - f - 4;
+            Plane p;
+            p.dx = shr_round(static_cast<I128>(A < 0 ? -nx : nx) * R, sh);
+            p.dy = shr_round(static_cast<I128>(A < 0 ? -ny : ny) * R, sh);
+            p.o = static_cast<std::int64_t>((static_cast<I128>(c2) << f) + ((static_cast<I128>(p.dx) * ox + static_cast<I128>(p.dy) * oy) >> 4));
+            return p;
+        };
+        const bool flat = !s.iip;   // the colour of vertex 2 (see above)
+        pr = plane(flat ? v[2].r : v[0].r, flat ? v[2].r : v[1].r, v[2].r, tf.cf);
+        pg = plane(flat ? v[2].g : v[0].g, flat ? v[2].g : v[1].g, v[2].g, tf.cf);
+        pb = plane(flat ? v[2].b : v[0].b, flat ? v[2].b : v[1].b, v[2].b, tf.cf);
+        pa = plane(flat ? v[2].a : v[0].a, flat ? v[2].a : v[1].a, v[2].a, tf.cf);
+        pf = plane(v[0].f, v[1].f, v[2].f, tf.cf);
+        pz = plane(v[0].z, v[1].z, v[2].z, 16);
+        if (s.fst) {
+            ps = plane(v[0].u, v[1].u, v[2].u, tf.cf);
+            pt = plane(v[0].v, v[1].v, v[2].v, tf.cf);
+        } else {
+            const double m = std::max({std::fabs(static_cast<double>(v[0].s)), std::fabs(static_cast<double>(v[1].s)), std::fabs(static_cast<double>(v[2].s)),
+                                       std::fabs(static_cast<double>(v[0].t)), std::fabs(static_cast<double>(v[1].t)), std::fabs(static_cast<double>(v[2].t)),
+                                       std::fabs(static_cast<double>(v[0].q)), std::fabs(static_cast<double>(v[1].q)), std::fabs(static_cast<double>(v[2].q))});
+            int ex = 0;
+            if (m > 0.0 && std::isfinite(m)) std::frexp(m, &ex);   // m = f * 2^ex, 0.5 <= f < 1
+            const auto fx = [&](float c) { return std::isfinite(c) ? static_cast<std::int64_t>(std::trunc(std::ldexp(static_cast<double>(c), tf.vb - ex))) : 0; };
+            ps = plane(fx(v[0].s), fx(v[1].s), fx(v[2].s), tf.pf);
+            pt = plane(fx(v[0].t), fx(v[1].t), fx(v[2].t), tf.pf);
+            pq = plane(fx(v[0].q), fx(v[1].q), fx(v[2].q), tf.pf);
+        }
+    }
     for (int y = miny; y <= maxy; ++y) {
         const float py = static_cast<float>(y);
         for (int x = minx; x <= maxx; ++x) {
@@ -500,6 +593,31 @@ void triangle(const Setup &s, const Vertex *v) {
             if (!edge_in(e0 * sg, (y1 - y2) * sg, (x2 - x1) * sg) || !edge_in(e1 * sg, (y2 - y0) * sg, (x0 - x2) * sg) ||
                 !edge_in(e2 * sg, (y0 - y1) * sg, (x1 - x0) * sg))
                 continue;
+            if (tf.on) [[unlikely]] {
+                const int dx = x - minx, dy = y - miny;
+                const auto c8 = [&](const Plane &p) { return static_cast<float>(std::clamp<std::int64_t>(p.at(dx, dy) >> tf.cf, 0, 255)); };
+                Attr at;
+                at.r = c8(pr);
+                at.g = c8(pg);
+                at.b = c8(pb);
+                at.a = c8(pa);
+                at.f = c8(pf);
+                at.z = static_cast<double>(std::clamp<std::int64_t>(pz.at(dx, dy) >> 16, 0, 0xFFFFFFFFll));
+                at.q = 1.0f;
+                if (s.fst) {
+                    at.s = std::ldexp(static_cast<float>(ps.at(dx, dy) >> (tf.cf - 4)), -4);   // shade divides by 16
+                    at.t = std::ldexp(static_cast<float>(pt.at(dx, dy) >> (tf.cf - 4)), -4);
+                } else {
+                    const int k = tf.vb + tf.pf - tf.db;
+                    const std::int64_t sd = ps.at(dx, dy) >> k, td = pt.at(dx, dy) >> k;
+                    std::int64_t qd = pq.at(dx, dy) >> k;
+                    if (qd == 0) qd = 1;
+                    at.s = std::ldexp(static_cast<float>(floor_div(static_cast<I128>(sd) << (s.tw + 8), qd)), -8 - static_cast<int>(s.tw));
+                    at.t = std::ldexp(static_cast<float>(floor_div(static_cast<I128>(td) << (s.th + 8), qd)), -8 - static_cast<int>(s.th));
+                }
+                plot(s, x, y, at);
+                continue;
+            }
             const float w0 = e0 * inv;
             const float w1 = e1 * inv;
             const float w2 = 1.0f - w0 - w1;
