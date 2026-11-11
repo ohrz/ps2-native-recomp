@@ -478,12 +478,16 @@ Attr lerp3(const Attr &a, const Attr &b, const Attr &c, float wa, float wb, floa
 //   O  = c2 * 2^F + floor((DX * (16 * minx - X2) + DY * (16 * miny - Y2)) / 16)       (value at the pixel minx, miny)
 //   value(x, y) = O + (x - minx) * DX + (y - miny) * DY                                (hardware: one add for each pixel)
 // A value that is the same at the three vertices has DX = DY = 0, thus it is exact (see lerp3).
-//   Colour, fog: F = CF (12). The pixel value is floor(value / 2^F), clamped to 0..255.
-//   Z:           F = 16. The pixel value is floor(value / 2^16), clamped to 0..2^32 - 1.
-//   U, V (FST):  F = CF. The coordinate with 8 fraction bits is floor(value / 2^(F - 4)).
-//   S, T, Q:     2^ex is the first power of 2 above the largest of the 9 absolute values. c = trunc(value * 2^(VB - ex)),
-//                VB = 24. F = PF (12). The divider uses floor(value / 2^(VB + PF - DB)), DB = 24, a Q of 0 becomes 1:
-//                U = floor(S * 2^(TW + 8) / Q), V = floor(T * 2^(TH + 8) / Q)          (texel coordinate, 8 fraction bits)
+// Each plane has a word of W bits: DX, DY, O and the value are two's complement numbers modulo 2^W. Thus hardware
+// needs only W bits (W + 4 bits of DX and DY for O). The value of a pixel is the signed number of W bits.
+//   Colour, fog: F = CF (12), W = F + 12. The pixel value is floor(value / 2^F), clamped to 0..255.
+//   Z:           F = 16, W = 52. The pixel value is floor(value / 2^16), clamped to 0..2^32 - 1.
+//   U, V (FST):  F = CF, W = F + 16. The coordinate with 8 fraction bits is U8 = floor(value / 2^(F - 4)).
+//   S, T, Q:     A float that is not a normal number (0, denormal, infinity, NaN) counts as 0. 2^ex is the first power
+//                of 2 above the largest of the 9 absolute values. c = trunc(value * 2^(VB - ex)), VB = 24, |c| < 2^24.
+//                F = PF (12), W = VB + PF + 4. The divider uses floor(value / 2^(VB + PF - DB)), DB = 24. A Q of 0
+//                becomes 1. U8 = floor(S * 2^(TW + 8) / Q), V8 = floor(T * 2^(TH + 8) / Q), each clamped to
+//                -2^23..2^23 - 1 (texel coordinate with 8 fraction bits).
 struct TriFixed {
     bool on = false;
     int vb = 24, pf = 12, db = 24, cf = 12, rb = 24;
@@ -494,7 +498,7 @@ const TriFixed &tri_fixed() {
         if (const char *e = std::getenv("PS2_GS_TRI_FIXED")) {
             r.on = true;
             if (std::strchr(e, ',')) std::sscanf(e, "%d,%d,%d,%d,%d", &r.vb, &r.pf, &r.db, &r.cf, &r.rb);
-            if (r.vb < 8 || r.vb > 40 || r.pf < 0 || r.pf > 20 || r.db < 4 || r.db > r.vb + r.pf || r.cf < 4 || r.cf > 24 || r.rb < 8 || r.rb > 40)
+            if (r.vb < 8 || r.vb > 36 || r.pf < 0 || r.pf > 20 || r.db < 4 || r.db > r.vb + r.pf || r.cf < 4 || r.cf > 24 || r.rb < 8 || r.rb > 40)
                 r.on = false;
         }
         return r;
@@ -503,8 +507,13 @@ const TriFixed &tri_fixed() {
 }
 using I128 = __int128;
 struct Plane {
-    std::int64_t o, dx, dy;
-    std::int64_t at(int x, int y) const { return o + x * dx + y * dy; }
+    std::uint64_t o, dx, dy;   // modulo 2^64, the low W bits count
+    int w;
+    // the signed value of W bits at the pixel (x, y) relative to the origin pixel
+    std::int64_t at(int x, int y) const {
+        const std::uint64_t v = o + static_cast<std::uint64_t>(x) * dx + static_cast<std::uint64_t>(y) * dy;
+        return static_cast<std::int64_t>(v << (64 - w)) >> (64 - w);
+    }
 };
 // arithmetic shift right with the round to the nearest integer (sh > 0), or a shift left
 std::int64_t shr_round(I128 v, int sh) {
@@ -552,35 +561,38 @@ void triangle(const Setup &s, const Vertex *v) {
         const int n = 64 - __builtin_clzll(absa);
         const std::int64_t R = static_cast<std::int64_t>((static_cast<I128>(1) << (tf.rb + n - 1)) / absa);
         const std::int64_t ox = 16 * static_cast<std::int64_t>(minx) - X2, oy = 16 * static_cast<std::int64_t>(miny) - Y2;
-        const auto plane = [&](std::int64_t c0, std::int64_t c1, std::int64_t c2, int f) {
+        const auto plane = [&](std::int64_t c0, std::int64_t c1, std::int64_t c2, int f, int w) {
             const std::int64_t nx = (c0 - c2) * (Y1 - Y2) + (c1 - c2) * (Y2 - Y0), ny = (c0 - c2) * (X2 - X1) + (c1 - c2) * (X0 - X2);
             const int sh = tf.rb + n - 1 - f - 4;
+            const std::int64_t dx = shr_round(static_cast<I128>(A < 0 ? -nx : nx) * R, sh), dy = shr_round(static_cast<I128>(A < 0 ? -ny : ny) * R, sh);
             Plane p;
-            p.dx = shr_round(static_cast<I128>(A < 0 ? -nx : nx) * R, sh);
-            p.dy = shr_round(static_cast<I128>(A < 0 ? -ny : ny) * R, sh);
-            p.o = static_cast<std::int64_t>((static_cast<I128>(c2) << f) + ((static_cast<I128>(p.dx) * ox + static_cast<I128>(p.dy) * oy) >> 4));
+            p.w = w;
+            p.dx = static_cast<std::uint64_t>(dx);
+            p.dy = static_cast<std::uint64_t>(dy);
+            p.o = static_cast<std::uint64_t>((static_cast<I128>(c2) << f) + ((static_cast<I128>(dx) * ox + static_cast<I128>(dy) * oy) >> 4));
             return p;
         };
         const bool flat = !s.iip;   // the colour of vertex 2 (see above)
-        pr = plane(flat ? v[2].r : v[0].r, flat ? v[2].r : v[1].r, v[2].r, tf.cf);
-        pg = plane(flat ? v[2].g : v[0].g, flat ? v[2].g : v[1].g, v[2].g, tf.cf);
-        pb = plane(flat ? v[2].b : v[0].b, flat ? v[2].b : v[1].b, v[2].b, tf.cf);
-        pa = plane(flat ? v[2].a : v[0].a, flat ? v[2].a : v[1].a, v[2].a, tf.cf);
-        pf = plane(v[0].f, v[1].f, v[2].f, tf.cf);
-        pz = plane(v[0].z, v[1].z, v[2].z, 16);
+        pr = plane(flat ? v[2].r : v[0].r, flat ? v[2].r : v[1].r, v[2].r, tf.cf, tf.cf + 12);
+        pg = plane(flat ? v[2].g : v[0].g, flat ? v[2].g : v[1].g, v[2].g, tf.cf, tf.cf + 12);
+        pb = plane(flat ? v[2].b : v[0].b, flat ? v[2].b : v[1].b, v[2].b, tf.cf, tf.cf + 12);
+        pa = plane(flat ? v[2].a : v[0].a, flat ? v[2].a : v[1].a, v[2].a, tf.cf, tf.cf + 12);
+        pf = plane(v[0].f, v[1].f, v[2].f, tf.cf, tf.cf + 12);
+        pz = plane(v[0].z, v[1].z, v[2].z, 16, 52);
         if (s.fst) {
-            ps = plane(v[0].u, v[1].u, v[2].u, tf.cf);
-            pt = plane(v[0].v, v[1].v, v[2].v, tf.cf);
+            ps = plane(v[0].u, v[1].u, v[2].u, tf.cf, tf.cf + 16);
+            pt = plane(v[0].v, v[1].v, v[2].v, tf.cf, tf.cf + 16);
         } else {
-            const double m = std::max({std::fabs(static_cast<double>(v[0].s)), std::fabs(static_cast<double>(v[1].s)), std::fabs(static_cast<double>(v[2].s)),
-                                       std::fabs(static_cast<double>(v[0].t)), std::fabs(static_cast<double>(v[1].t)), std::fabs(static_cast<double>(v[2].t)),
-                                       std::fabs(static_cast<double>(v[0].q)), std::fabs(static_cast<double>(v[1].q)), std::fabs(static_cast<double>(v[2].q))});
+            const auto nz = [](float c) { return std::isnormal(c) ? static_cast<double>(c) : 0.0; };
+            const double m = std::max({std::fabs(nz(v[0].s)), std::fabs(nz(v[1].s)), std::fabs(nz(v[2].s)), std::fabs(nz(v[0].t)), std::fabs(nz(v[1].t)),
+                                       std::fabs(nz(v[2].t)), std::fabs(nz(v[0].q)), std::fabs(nz(v[1].q)), std::fabs(nz(v[2].q))});
             int ex = 0;
-            if (m > 0.0 && std::isfinite(m)) std::frexp(m, &ex);   // m = f * 2^ex, 0.5 <= f < 1
-            const auto fx = [&](float c) { return std::isfinite(c) ? static_cast<std::int64_t>(std::trunc(std::ldexp(static_cast<double>(c), tf.vb - ex))) : 0; };
-            ps = plane(fx(v[0].s), fx(v[1].s), fx(v[2].s), tf.pf);
-            pt = plane(fx(v[0].t), fx(v[1].t), fx(v[2].t), tf.pf);
-            pq = plane(fx(v[0].q), fx(v[1].q), fx(v[2].q), tf.pf);
+            if (m > 0.0) std::frexp(m, &ex);   // m = f * 2^ex, 0.5 <= f < 1
+            const auto fx = [&](float c) { return static_cast<std::int64_t>(std::trunc(std::ldexp(nz(c), tf.vb - ex))); };
+            const int w = tf.vb + tf.pf + 4;
+            ps = plane(fx(v[0].s), fx(v[1].s), fx(v[2].s), tf.pf, w);
+            pt = plane(fx(v[0].t), fx(v[1].t), fx(v[2].t), tf.pf, w);
+            pq = plane(fx(v[0].q), fx(v[1].q), fx(v[2].q), tf.pf, w);
         }
     }
     for (int y = miny; y <= maxy; ++y) {
@@ -612,8 +624,11 @@ void triangle(const Setup &s, const Vertex *v) {
                     const std::int64_t sd = ps.at(dx, dy) >> k, td = pt.at(dx, dy) >> k;
                     std::int64_t qd = pq.at(dx, dy) >> k;
                     if (qd == 0) qd = 1;
-                    at.s = std::ldexp(static_cast<float>(floor_div(static_cast<I128>(sd) << (s.tw + 8), qd)), -8 - static_cast<int>(s.tw));
-                    at.t = std::ldexp(static_cast<float>(floor_div(static_cast<I128>(td) << (s.th + 8), qd)), -8 - static_cast<int>(s.th));
+                    const std::int64_t lim = 1 << 23;
+                    const std::int64_t u8 = std::clamp<std::int64_t>(floor_div(static_cast<I128>(sd) << (s.tw + 8), qd), -lim, lim - 1);
+                    const std::int64_t v8 = std::clamp<std::int64_t>(floor_div(static_cast<I128>(td) << (s.th + 8), qd), -lim, lim - 1);
+                    at.s = std::ldexp(static_cast<float>(u8), -8 - static_cast<int>(s.tw));
+                    at.t = std::ldexp(static_cast<float>(v8), -8 - static_cast<int>(s.th));
                 }
                 plot(s, x, y, at);
                 continue;
