@@ -835,7 +835,66 @@ void draw(const State &st, const Vertex *v, int count) {
         };
         const std::uint32_t fall = (s.fpsm == PSMCT24 || s.fpsm == PSMZ24) ? 0xFFFFFFu : (geo(s.fpsm).ph == 64 && !geo(s.fpsm).half) ? 0x80F8F8F8u : 0xFFFFFFFFu;
         const bool rule = ((s.fbmsk & fall) != fall && hit(s.fbp, fg)) || (s.zte && !s.zmsk && hit(s.zbp, zg));
-        std::snprintf(key, sizeof key, "rule %d %s %s tpsm %02X fpsm %02X %s fbmsk %08X fst %d abe %d zwrite %d", rule ? 1 : 0,
+        // finer model: the pages of the box of the primitive (inside the scissor rectangle)
+        int bx0 = s.scax0, bx1 = s.scax1, by0 = s.scay0, by1 = s.scay1;
+        {
+            const int nv = p == 6 ? 2 : 3;
+            int xl = 1 << 30, xh = -(1 << 30), yl = 1 << 30, yh = -(1 << 30);
+            for (int i = 0; i < nv; ++i) {
+                const int X = static_cast<int>(v[i].x) - static_cast<int>(s.ofx), Y = static_cast<int>(v[i].y) - static_cast<int>(s.ofy);
+                xl = std::min(xl, X); xh = std::max(xh, X); yl = std::min(yl, Y); yh = std::max(yh, Y);
+            }
+            bx0 = std::max(bx0, (xl + 15) >> 4); bx1 = std::min(bx1, ((xh + 15) >> 4) - 1);
+            by0 = std::max(by0, (yl + 15) >> 4); by1 = std::min(by1, ((yh + 15) >> 4) - 1);
+        }
+        const auto hit2 = [&](std::uint32_t bp, const Geo &g) {
+            if (bx0 > bx1 || by0 > by1) return false;
+            const int pr = per_row(s.fbw, g.half);
+            const int lo = static_cast<int>(bp / 32) + (by0 / g.ph) * pr + bx0 / g.pw;
+            const int hi = static_cast<int>(bp / 32) + (by1 / g.ph) * pr + bx1 / g.pw;
+            return tlo <= hi && lo <= thi;
+        };
+        const bool rule2 = ((s.fbmsk & fall) != fall && hit2(s.fbp, fg)) || (s.zte && !s.zmsk && hit2(s.zbp, zg));
+        if (rule) {
+            static std::map<std::string, int> shown3;
+            char k3[64];
+            std::snprintf(k3, sizeof k3, "%u %d %02X %u", p, s.bilinear ? 1 : 0, s.tpsm, s.tbp);
+            if (g_ovl_cur.pixels > 0 && shown3[k3]++ < 4) {
+                std::fprintf(stderr, "[gs-ovlp] p %u lin %d tbp %u tbw %u tpsm %02X tw %u th %u tfx %d tcc %d wm %d%d min %u,%u max %u,%u fbp %u fbw %u fpsm %02X fbmsk %08X zbp %u zpsm %02X zte %d ztst %d zmsk %d ate %d atst %d aref %u afail %d date %d abe %d abcd %d%d%d%d fix %u iip %d fst %d sc %d,%d-%d,%d pixels %llu own %llu conf %llu |",
+                             p, s.bilinear ? 1 : 0, s.tbp, s.tbw, s.tpsm, s.tw, s.th, s.tfx, s.tcc, s.wms, s.wmt, s.minu, s.minv, s.maxu, s.maxv, s.fbp, s.fbw, s.fpsm, s.fbmsk, s.zbp, s.zpsm,
+                             s.zte ? 1 : 0, s.ztst, s.zmsk ? 1 : 0, s.ate ? 1 : 0, s.atst, static_cast<unsigned>(s.aref), s.afail, s.date ? 1 : 0, s.abe ? 1 : 0, s.a, s.b, s.c, s.d, static_cast<unsigned>(s.fix), s.iip ? 1 : 0, s.fst ? 1 : 0,
+                             s.scax0, s.scay0, s.scax1, s.scay1, static_cast<unsigned long long>(g_ovl_cur.pixels), static_cast<unsigned long long>(g_ovl_cur.own), static_cast<unsigned long long>(conf));
+                for (int i = 0; i < (p == 6 ? 2 : 3); ++i)
+                    std::fprintf(stderr, " v%d xy %.4f,%.4f uv %.4f,%.4f rgba %u,%u,%u,%u z %u", i, (v[i].x - s.ofx) / 16.0, (v[i].y - s.ofy) / 16.0, v[i].u / 16.0, v[i].v / 16.0,
+                                 static_cast<unsigned>(v[i].r), static_cast<unsigned>(v[i].g), static_cast<unsigned>(v[i].b), static_cast<unsigned>(v[i].a), static_cast<unsigned>(v[i].z));
+                std::fprintf(stderr, "\n");
+            }
+        }
+        // Exact rules of the FPGA GS (gs_core): "own" is a TRIANGLE with the nearest filter that reads the frame word of
+        // its own pixel (the overlap rule is false then). "diag" is a SPRITE that copies the frame on itself with the
+        // bilinear filter, one texel for each pixel, texels x - 1, x and y - 1, y (the diagonal order of gs_tri_cov).
+        const bool zwr = s.zte && !s.zmsk;
+        const bool same = s.tbp == s.fbp && s.tbw == s.fbw && (s.fpsm == PSMCT32 || s.fpsm == PSMCT24) && s.tw <= 10 && s.th <= 10 && !zwr && s.fst;
+        bool own = same && p >= 3 && p <= 5 && !s.bilinear && s.wms <= 1 && s.wmt <= 1 &&
+                   (s.tpsm == PSMCT32 || s.tpsm == PSMCT24 || s.tpsm == 0x1B || s.tpsm == 0x24 || s.tpsm == 0x2C);
+        for (int i = 0; i < 3 && own; ++i) {
+            const int X = static_cast<int>(v[i].x) - static_cast<int>(s.ofx), Y = static_cast<int>(v[i].y) - static_cast<int>(s.ofy);
+            const int cu = static_cast<int>(v[i].u) - X, cv = static_cast<int>(v[i].v) - Y;
+            const int cu0 = static_cast<int>(v[0].u) - (static_cast<int>(v[0].x) - static_cast<int>(s.ofx));
+            const int cv0 = static_cast<int>(v[0].v) - (static_cast<int>(v[0].y) - static_cast<int>(s.ofy));
+            own = cu == cu0 && cv == cv0 && cu >= 0 && cu < 16 && cv >= 0 && cv < 16 && X >= 0 && X <= (16 << s.tw) && Y >= 0 && Y <= (16 << s.th);
+        }
+        bool diag = same && p == 6 && s.bilinear && s.wms == 1 && s.wmt == 1 && (s.tpsm == PSMCT32 || s.tpsm == PSMCT24);
+        if (diag) {
+            const int X0 = static_cast<int>(v[0].x) - static_cast<int>(s.ofx), Y0 = static_cast<int>(v[0].y) - static_cast<int>(s.ofy);
+            const int X1 = static_cast<int>(v[1].x) - static_cast<int>(s.ofx), Y1 = static_cast<int>(v[1].y) - static_cast<int>(s.ofy);
+            const int ou = static_cast<int>(v[0].u) - X0 + 8, ov = static_cast<int>(v[0].v) - Y0 + 8;
+            diag = X1 > X0 && Y1 > Y0 && X1 - X0 == static_cast<int>(v[1].u) - static_cast<int>(v[0].u) &&
+                   Y1 - Y0 == static_cast<int>(v[1].v) - static_cast<int>(v[0].v) && ou >= 0 && ou < 16 && ov >= 0 && ov < 16 &&
+                   X1 <= (16 << s.tw) && Y1 <= (16 << s.th);
+        }
+        std::snprintf(key, sizeof key, "rule %d%d%s %s %s tpsm %02X fpsm %02X %s fbmsk %08X fst %d abe %d zwrite %d", rule ? 1 : 0, rule2 ? 1 : 0,
+                      own ? " own " : diag ? " diag" : "     ",
                       p == 6 ? "sprite  " : p >= 3 ? "triangle" : "other   ", s.bilinear ? "bilinear" : "nearest ", s.tpsm, s.fpsm,
                       s.tbp == s.fbp ? "tex=frame" : s.tbp == s.zbp ? "tex=z    " : "tex other", s.fbmsk, s.fst ? 1 : 0, s.abe ? 1 : 0,
                       (s.zte && !s.zmsk) ? 1 : 0);
