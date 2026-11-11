@@ -488,6 +488,18 @@ Attr lerp3(const Attr &a, const Attr &b, const Attr &c, float wa, float wb, floa
 //                F = PF (12), W = VB + PF + 4. The divider uses floor(value / 2^(VB + PF - DB)), DB = 24. A Q of 0
 //                becomes 1. U8 = floor(S * 2^(TW + 8) / Q), V8 = floor(T * 2^(TH + 8) / Q), each clamped to
 //                -2^23..2^23 - 1 (texel coordinate with 8 fraction bits).
+// PS2_GS_PIXSTAT: the register state of the textured triangles (primitives and box pixels for each state)
+std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> g_tri_state;
+void tri_state(const Setup &s, std::uint64_t box) {
+    char k[200];
+    std::snprintf(k, sizeof k, "tpsm %02X %s %s tfx %d tcc %d wm %d%d tw %u th %u | fpsm %02X fbmsk %08X | zte %d ztst %d zpsm %02X zmsk %d | ate %d atst %d afail %d "
+                  "date %d | abe %d abcd %d%d%d%d | iip %d fge %d", s.tpsm, s.bilinear ? "lin" : "near", s.fst ? "fst" : "stq", s.tfx, s.tcc, s.wms, s.wmt,
+                  s.tw, s.th, s.fpsm, s.fbmsk, s.zte, s.ztst, s.zpsm, s.zmsk, s.ate, s.atst, s.afail, s.date, s.abe, s.a, s.b, s.c, s.d, s.iip, s.fge);
+    auto &e = g_tri_state[k];
+    ++e.first;
+    e.second += box;
+}
+
 struct TriFixed {
     bool on = false;
     int vb = 24, pf = 12, db = 24, cf = 12, rb = 24;
@@ -545,7 +557,10 @@ void triangle(const Setup &s, const Vertex *v) {
     const int maxy = std::min(s.scay1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))) - 1);
     if (minx > maxx || miny > maxy) return;
     if (g_pix_on) [[unlikely]] if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to)
+    {
         g_pix_box[2][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0] += static_cast<std::uint64_t>(maxx - minx + 1) * static_cast<std::uint64_t>(maxy - miny + 1);
+        if (s.tme) tri_state(s, static_cast<std::uint64_t>(maxx - minx + 1) * static_cast<std::uint64_t>(maxy - miny + 1));
+    }
     const float inv = 1.0f / area;
     const float sg = area > 0.0f ? 1.0f : -1.0f;
     const auto edge_in = [](float e, float gx, float gy) { return e > 0.0f || (e == 0.0f && (gx > 0.0f || (gx == 0.0f && gy > 0.0f))); };
@@ -687,6 +702,9 @@ void reset() {}
 
 void pixel_stats() {
     if (!g_pix_on) return;
+    for (const auto &[k, c] : g_tri_state)
+        std::fprintf(stderr, "[gs-tristate] %s | primitives %llu box %llu\n", k.c_str(), static_cast<unsigned long long>(c.first),
+                     static_cast<unsigned long long>(c.second));
     static const char *cls[4] = {"point", "line", "triangle", "sprite"};
     static const char *tex[3] = {"no texture", "texture nearest", "texture bilinear"};
     for (int c = 0; c < 4; ++c)
