@@ -188,15 +188,42 @@ void build_tables() {
 
 std::uint32_t wrap(std::uint32_t a) { return a & (kMemorySize - 1); }
 
+}  // namespace
+
+namespace ovl {
+bool on = false, tex = false, own = false;
+std::uint64_t serial = 0, prim_start = 0;
+std::uint32_t min_dist = ~0u;
+std::uint32_t rd_words[8] = {};
+int rd_n = 0;
+std::uint64_t g_stamp[kMemorySize / 4] = {};
+}
+
+namespace {
+
 template <typename T>
 T get(std::uint32_t a) {
+    if (ovl::on && ovl::tex) [[unlikely]] {
+        const std::uint32_t w = wrap(a) >> 2;
+        if (ovl::rd_n < 8) ovl::rd_words[ovl::rd_n++] = w;
+        const std::uint64_t st = ovl::g_stamp[w];
+        if (st > ovl::prim_start && ovl::serial - st < ovl::min_dist) ovl::min_dist = static_cast<std::uint32_t>(ovl::serial - st);
+    }
     T v;
     std::memcpy(&v, g_memory + wrap(a), sizeof v);
     return v;
 }
 
 template <typename T>
-void put(std::uint32_t a, T v) { std::memcpy(g_memory + wrap(a), &v, sizeof v); }
+void put(std::uint32_t a, T v) {
+    if (ovl::on) [[unlikely]] {
+        const std::uint32_t w = wrap(a) >> 2;
+        ovl::g_stamp[w] = ovl::serial;
+        for (int i = 0; i < ovl::rd_n; ++i)
+            if (ovl::rd_words[i] == w) ovl::own = true;
+    }
+    std::memcpy(g_memory + wrap(a), &v, sizeof v);
+}
 
 std::uint32_t page_address(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t pw, std::uint32_t ph) {
     const std::uint32_t per_row = std::max<std::uint32_t>(1, bw * 64 / pw);
@@ -1540,6 +1567,7 @@ void stats() {
     gpu::stats();
 #endif
     raster::pixel_stats();
+    raster::ovl_stats();
     std::fprintf(stderr, "[gs] %llu primitives drawn, register writes:", static_cast<unsigned long long>(g_primitives));
     for (int r = 0; r < 128; ++r)
         if (g_writes[r]) std::fprintf(stderr, " %02X:%llu", r, static_cast<unsigned long long>(g_writes[r]));

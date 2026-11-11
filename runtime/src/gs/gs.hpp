@@ -66,6 +66,16 @@ void write_privileged(std::uint32_t address, std::uint64_t value);
 void vblank(bool start);
 bool interlaced_odd_field();
 
+// PS2_GS_OVLSTAT (raster.cpp): the memory access functions record the word of each write with the number of
+// its pixel, and compare each texel read with the writes of the same primitive.
+namespace ovl {
+extern bool on, tex, own;                      // statistics on, the read is a texel read, the pixel writes a word that it read
+extern std::uint64_t serial, prim_start;       // number of the pixel, number of the last pixel before the primitive
+extern std::uint32_t min_dist;                 // smallest distance (pixels) of a texel read to the write of its word
+extern std::uint32_t rd_words[8];
+extern int rd_n;
+}
+
 std::uint32_t address32(std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 std::uint32_t read_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
 void write_pixel(std::uint32_t psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t value);

@@ -19,5 +19,8 @@ void pixel_stats();
 // PS2_GS_PIXSTAT_WIN=A,B: the counters work only after vsync A up to vsync B. The caller counts the vsyncs with pixel_vsync().
 // The table also gives the box positions of the triangles (the scan positions of a box scan).
 void pixel_vsync();
+// PS2_GS_OVLSTAT=1: table of the textured primitives with a texel read of a word that an earlier pixel of the same
+// primitive wrote (the true order of the overlap mode of the FPGA GS). The window is PS2_GS_PIXSTAT_WIN.
+void ovl_stats();
 
 }

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 
@@ -60,7 +62,9 @@ std::uint32_t fetch(const Setup &s, int x, int y) {
     };
     x = wrap(x, 1 << s.tw, s.wms, s.minu, s.maxu);
     y = wrap(y, 1 << s.th, s.wmt, s.minv, s.maxv);
+    ovl::tex = true;
     const std::uint32_t raw = read_pixel(s.tpsm, s.tbp, s.tbw, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y));
+    ovl::tex = false;
     switch (s.tpsm) {
     case PSMCT32: case PSMZ32: return raw;
     case PSMCT24: case PSMZ24: return (raw & 0xFFFFFFu) | (((s.aem && !(raw & 0xFFFFFFu)) ? 0u : s.ta0) << 24);
@@ -289,6 +293,16 @@ std::uint64_t g_pix_box[4][3][2] = {};  // positions of the box of each triangle
 std::uint64_t g_pix_vsyncs = 0;         // vsyncs that pixel_vsync() counted
 std::uint64_t g_pix_from = 0, g_pix_to = ~0ull;  // PS2_GS_PIXSTAT_WIN=A,B: count only after vsync A up to vsync B
 
+// PS2_GS_OVLSTAT=1: for each textured primitive, count the pixels with a texel read of a word that an earlier pixel
+// of the same primitive wrote (a true order between the pixels), by the distance in pixels. "own" counts the pixels
+// that write a word that they read as a texel. The table has one line for each kind of primitive.
+struct OvlCount {
+    std::uint64_t prims = 0, prims_conf = 0, pixels = 0, pixels_in_conf = 0, own = 0;
+    std::uint64_t hist[6] = {};
+};
+OvlCount g_ovl_cur;
+std::map<std::string, OvlCount> g_ovl_tab;
+
 void plot(const Setup &s, int x, int y, const Attr &at) {
     if (g_pix_on) [[unlikely]] if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to) ++g_pix[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
     if (g_probe.on) [[unlikely]] {
@@ -304,6 +318,20 @@ void plot(const Setup &s, int x, int y, const Attr &at) {
                          zbefore, at.r, at.g, at.b, at.a, at.s, at.t, at.q);
             return;
         }
+    }
+    if (ovl::on) [[unlikely]] {
+        ++ovl::serial;
+        ovl::rd_n = 0;
+        ovl::min_dist = ~0u;
+        ovl::own = false;
+        shade(s, x, y, at);
+        ++g_ovl_cur.pixels;
+        if (ovl::own) ++g_ovl_cur.own;
+        if (ovl::min_dist != ~0u) {
+            const std::uint32_t d = ovl::min_dist;
+            ++g_ovl_cur.hist[d <= 1 ? 0 : d <= 4 ? 1 : d <= 16 ? 2 : d <= 64 ? 3 : d <= 256 ? 4 : 5];
+        }
+        return;
     }
     shade(s, x, y, at);
 }
@@ -510,6 +538,18 @@ void pixel_stats() {
 
 void pixel_vsync() { ++g_pix_vsyncs; }
 
+void ovl_stats() {
+    for (const auto &[k, c] : g_ovl_tab)
+        std::fprintf(stderr, "[gs-ovlstat] %s | primitives %llu, with conflict %llu | pixels %llu, in primitives with conflict %llu, own word %llu | "
+                             "conflict pixels by distance 1: %llu, 2-4: %llu, 5-16: %llu, 17-64: %llu, 65-256: %llu, more: %llu\n",
+                     k.c_str(), static_cast<unsigned long long>(c.prims), static_cast<unsigned long long>(c.prims_conf),
+                     static_cast<unsigned long long>(c.pixels), static_cast<unsigned long long>(c.pixels_in_conf),
+                     static_cast<unsigned long long>(c.own), static_cast<unsigned long long>(c.hist[0]),
+                     static_cast<unsigned long long>(c.hist[1]), static_cast<unsigned long long>(c.hist[2]),
+                     static_cast<unsigned long long>(c.hist[3]), static_cast<unsigned long long>(c.hist[4]),
+                     static_cast<unsigned long long>(c.hist[5]));
+}
+
 void draw(const State &st, const Vertex *v, int count) {
     const Setup s = make_setup(st);
     static const bool pix_env = [] { const char *e = std::getenv("PS2_GS_PIXSTAT"); return e && *e == '1'; }();
@@ -527,6 +567,20 @@ void draw(const State &st, const Vertex *v, int count) {
         g_pix_cls = p == 0 ? 0 : p <= 2 ? 1 : p <= 5 ? 2 : 3;
         if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to) ++g_pix_prims[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
     }
+    static const bool ovl_env = [] { const char *e = std::getenv("PS2_GS_OVLSTAT"); return e && *e == '1'; }();
+    if (ovl_env) [[unlikely]] {
+        static const bool win = [] {
+            if (const char *e = std::getenv("PS2_GS_PIXSTAT_WIN")) {
+                unsigned long long a = 0, b = 0;
+                if (std::sscanf(e, "%llu,%llu", &a, &b) == 2) g_pix_from = a, g_pix_to = b;
+            }
+            return true;
+        }();
+        (void)win;
+        ovl::on = s.tme && g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to;
+        ovl::prim_start = ovl::serial;
+        g_ovl_cur = OvlCount{};
+    }
     switch (st.prim & 7u) {
     case 0: {
         const Attr a = attr_of(s, v[0]);
@@ -538,6 +592,74 @@ void draw(const State &st, const Vertex *v, int count) {
     case 3: case 4: case 5: if (count >= 3) triangle(s, v); break;
     case 6: sprite(s, v); break;
     default: break;
+    }
+    if (ovl_env && ovl::on) [[unlikely]] {
+        ovl::on = false;
+        std::uint64_t conf = 0;
+        for (const std::uint64_t h : g_ovl_cur.hist) conf += h;
+        char key[192];
+        const unsigned p = st.prim & 7u;
+        // Model of the page rule of the FPGA GS (gs_core, "Overlap rule"): the range of the texture pages against the
+        // pages of the scissor rectangle in the frame and in the Z buffer. The address wrap at 4 MiB is not in the model.
+        struct Geo { int pw, ph; bool half; };
+        const auto geo = [](std::uint32_t psm) -> Geo {
+            switch (psm) {
+            case PSMCT16: case PSMCT16S: case PSMZ16: case PSMZ16S: return {64, 64, false};
+            case PSMT8: return {128, 64, true};
+            case PSMT4: return {128, 128, true};
+            default: return {64, 32, false};
+            }
+        };
+        const auto per_row = [](std::uint32_t bw, bool half) { return std::max(1, static_cast<int>(half ? bw / 2 : bw)); };
+        const bool known = p == 6 && s.fst;
+        const auto range = [&](int c0, int c1, int mode, int lg, int mn, int mx, int &lo, int &hi) {
+            const int sm = (1 << std::min(lg, 10)) - 1, b = s.bilinear ? 1 : 0;
+            lo = (std::min(c0, c1) >> 4) - b;
+            hi = (std::max(c0, c1) >> 4) + b;
+            switch (mode) {
+            case 0: if (!(known && lo >= 0 && hi <= sm)) lo = 0, hi = sm; break;
+            case 1: if (known) lo = std::clamp(lo, 0, sm), hi = std::clamp(hi, 0, sm); else lo = 0, hi = sm; break;
+            case 2: if (known) lo = std::clamp(lo, mn, mx), hi = std::clamp(hi, mn, mx); else lo = mn, hi = mx; break;
+            default: lo = mx, hi = mx | mn; break;
+            }
+        };
+        int ulo, uhi, vlo, vhi;
+        range(v[0].u, v[1].u, s.wms, static_cast<int>(s.tw), static_cast<int>(s.minu), static_cast<int>(s.maxu), ulo, uhi);
+        range(v[0].v, v[1].v, s.wmt, static_cast<int>(s.th), static_cast<int>(s.minv), static_cast<int>(s.maxv), vlo, vhi);
+        const Geo tg = geo(s.tpsm), fg = geo(s.fpsm), zg = geo(s.zpsm);
+        const int tpr = per_row(s.tbw, tg.half);
+        const int tlo = static_cast<int>(s.tbp / 32) + (vlo / tg.ph) * tpr + ulo / tg.pw;
+        const int thi = static_cast<int>(s.tbp / 32) + (vhi / tg.ph) * tpr + uhi / tg.pw + ((s.tbp % 32) ? 1 : 0);
+        const auto hit = [&](std::uint32_t bp, const Geo &g) {
+            const int pr = per_row(s.fbw, g.half);
+            const int lo = static_cast<int>(bp / 32) + (s.scay0 / g.ph) * pr + s.scax0 / g.pw;
+            const int hi = static_cast<int>(bp / 32) + (s.scay1 / g.ph) * pr + s.scax1 / g.pw;
+            return tlo <= hi && lo <= thi;
+        };
+        const std::uint32_t fall = (s.fpsm == PSMCT24 || s.fpsm == PSMZ24) ? 0xFFFFFFu : (geo(s.fpsm).ph == 64 && !geo(s.fpsm).half) ? 0x80F8F8F8u : 0xFFFFFFFFu;
+        const bool rule = ((s.fbmsk & fall) != fall && hit(s.fbp, fg)) || (s.zte && !s.zmsk && hit(s.zbp, zg));
+        std::snprintf(key, sizeof key, "rule %d %s %s tpsm %02X fpsm %02X %s fbmsk %08X fst %d abe %d zwrite %d", rule ? 1 : 0,
+                      p == 6 ? "sprite  " : p >= 3 ? "triangle" : "other   ", s.bilinear ? "bilinear" : "nearest ", s.tpsm, s.fpsm,
+                      s.tbp == s.fbp ? "tex=frame" : s.tbp == s.zbp ? "tex=z    " : "tex other", s.fbmsk, s.fst ? 1 : 0, s.abe ? 1 : 0,
+                      (s.zte && !s.zmsk) ? 1 : 0);
+        OvlCount &c = g_ovl_tab[key];
+        ++c.prims;
+        c.pixels += g_ovl_cur.pixels;
+        c.own += g_ovl_cur.own;
+        if (conf) {
+            ++c.prims_conf;
+            c.pixels_in_conf += g_ovl_cur.pixels;
+            static int shown = 0;
+            if (shown < 16 && p == 6) {
+                ++shown;
+                std::fprintf(stderr, "[gs-ovlstat] example sprite: xy (%.2f,%.2f)-(%.2f,%.2f) uv (%.2f,%.2f)-(%.2f,%.2f) pixels %llu conflict %llu d1 %llu\n",
+                             (v[0].x - s.ofx) / 16.0, (v[0].y - s.ofy) / 16.0, (v[1].x - s.ofx) / 16.0, (v[1].y - s.ofy) / 16.0,
+                             v[0].u / 16.0, v[0].v / 16.0, v[1].u / 16.0, v[1].v / 16.0,
+                             static_cast<unsigned long long>(g_ovl_cur.pixels), static_cast<unsigned long long>(conf),
+                             static_cast<unsigned long long>(g_ovl_cur.hist[0]));
+            }
+        }
+        for (int i = 0; i < 6; ++i) c.hist[i] += g_ovl_cur.hist[i];
     }
 }
 
