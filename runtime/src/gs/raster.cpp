@@ -285,9 +285,12 @@ bool g_pix_on = false;
 int g_pix_cls = 0;
 std::uint64_t g_pix[4][3][2] = {};
 std::uint64_t g_pix_prims[4][3][2] = {};
+std::uint64_t g_pix_box[4][3][2] = {};  // positions of the box of each triangle (the scan positions of the FPGA GS)
+std::uint64_t g_pix_vsyncs = 0;         // vsyncs that pixel_vsync() counted
+std::uint64_t g_pix_from = 0, g_pix_to = ~0ull;  // PS2_GS_PIXSTAT_WIN=A,B: count only after vsync A up to vsync B
 
 void plot(const Setup &s, int x, int y, const Attr &at) {
-    if (g_pix_on) [[unlikely]] ++g_pix[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
+    if (g_pix_on) [[unlikely]] if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to) ++g_pix[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
     if (g_probe.on) [[unlikely]] {
         static const char *spec = std::getenv("PS2_TRACE_PIXEL");
         static const int px = spec ? std::atoi(spec) : -1, py = spec && std::strchr(spec, ',') ? std::atoi(std::strchr(spec, ',') + 1) : -1;
@@ -425,6 +428,8 @@ void triangle(const Setup &s, const Vertex *v) {
     const int miny = std::max(s.scay0, static_cast<int>(std::ceil(std::min({y0, y1, y2}))));
     const int maxy = std::min(s.scay1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))) - 1);
     if (minx > maxx || miny > maxy) return;
+    if (g_pix_on) [[unlikely]] if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to)
+        g_pix_box[2][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0] += static_cast<std::uint64_t>(maxx - minx + 1) * static_cast<std::uint64_t>(maxy - miny + 1);
     const float inv = 1.0f / area;
     const float sg = area > 0.0f ? 1.0f : -1.0f;
     const auto edge_in = [](float e, float gx, float gy) { return e > 0.0f || (e == 0.0f && (gx > 0.0f || (gx == 0.0f && gy > 0.0f))); };
@@ -498,19 +503,29 @@ void pixel_stats() {
         for (int t = 0; t < 3; ++t)
             for (int a = 0; a < 2; ++a)
                 if (g_pix_prims[c][t][a])
-                    std::fprintf(stderr, "[gs-pixstat] %-8s %-16s %-8s primitives %10llu pixels %12llu\n", cls[c], tex[t],
+                    std::fprintf(stderr, "[gs-pixstat] %-8s %-16s %-8s primitives %10llu pixels %12llu box %12llu\n", cls[c], tex[t],
                                  a ? "blend" : "no blend", static_cast<unsigned long long>(g_pix_prims[c][t][a]),
-                                 static_cast<unsigned long long>(g_pix[c][t][a]));
+                                 static_cast<unsigned long long>(g_pix[c][t][a]), static_cast<unsigned long long>(g_pix_box[c][t][a]));
 }
+
+void pixel_vsync() { ++g_pix_vsyncs; }
 
 void draw(const State &st, const Vertex *v, int count) {
     const Setup s = make_setup(st);
     static const bool pix_env = [] { const char *e = std::getenv("PS2_GS_PIXSTAT"); return e && *e == '1'; }();
     if (pix_env) [[unlikely]] {
+        static const bool win = [] {
+            if (const char *e = std::getenv("PS2_GS_PIXSTAT_WIN")) {
+                unsigned long long a = 0, b = 0;
+                if (std::sscanf(e, "%llu,%llu", &a, &b) == 2) g_pix_from = a, g_pix_to = b;
+            }
+            return true;
+        }();
+        (void)win;
         g_pix_on = true;
         const unsigned p = st.prim & 7u;
         g_pix_cls = p == 0 ? 0 : p <= 2 ? 1 : p <= 5 ? 2 : 3;
-        ++g_pix_prims[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
+        if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to) ++g_pix_prims[g_pix_cls][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0];
     }
     switch (st.prim & 7u) {
     case 0: {

@@ -16,5 +16,8 @@ void draw(const State &s, const Vertex *v, int count);
 // PS2_GS_PIXSTAT=1: count the primitives and the pixels (inside the scissor, before the tests) of each class
 // (point, line, triangle, sprite) x (texture, bilinear) x (alpha blend). stats() of gs.cpp prints the table.
 void pixel_stats();
+// PS2_GS_PIXSTAT_WIN=A,B: the counters work only after vsync A up to vsync B. The caller counts the vsyncs with pixel_vsync().
+// The table also gives the box positions of the triangles (the scan positions of a box scan).
+void pixel_vsync();
 
 }

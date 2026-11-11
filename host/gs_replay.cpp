@@ -19,6 +19,7 @@
 #include "gs/dump.hpp"
 #include "gs/gif.hpp"
 #include "gs/gs.hpp"
+#include "gs/raster.hpp"
 #include "hw.hpp"
 
 #include "ps2/os.hpp"
@@ -121,6 +122,7 @@ int main(int argc, char **argv) {
             break;
         case ps2::gs::dump::kVsync: {
             const ps2::gs::tap::Vsync v = ps2::gs::dump::Reader::vsync(r);
+            ps2::gs::raster::pixel_vsync();
             if (v.crt_mode != crt_mode) {  // gs::display needs the mode (TV modes cut lines). SMODE2 has INT (bit 0) and FFMD (bit 1).
                 crt_mode = v.crt_mode;
                 ps2::hw::gs_set_crt(v.regs.smode2 & 1u, v.crt_mode, (v.regs.smode2 >> 1) & 1u);
