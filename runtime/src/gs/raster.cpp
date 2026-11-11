@@ -538,14 +538,14 @@ std::int64_t floor_div(I128 n, std::int64_t d) {
     return static_cast<std::int64_t>(q);
 }
 
-void triangle(const Setup &s, const Vertex *v) {
+void triangle(const Setup &s, const Vertex *v, bool box = false) {
     const float x0 = (static_cast<float>(v[0].x) - static_cast<float>(s.ofx)) / 16.0f, y0 = (static_cast<float>(v[0].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x1 = (static_cast<float>(v[1].x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(v[1].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x2 = (static_cast<float>(v[2].x) - static_cast<float>(s.ofx)) / 16.0f, y2 = (static_cast<float>(v[2].y) - static_cast<float>(s.ofy)) / 16.0f;
     const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if (area == 0.0f) return;
     Attr a0 = attr_of(s, v[0]), a1 = attr_of(s, v[1]), a2 = attr_of(s, v[2]);
-    if (!s.iip) {
+    if (!s.iip || box) {
         a0.r = a1.r = a2.r;
         a0.g = a1.g = a2.g;
         a0.b = a1.b = a2.b;
@@ -556,7 +556,7 @@ void triangle(const Setup &s, const Vertex *v) {
     const int miny = std::max(s.scay0, static_cast<int>(std::ceil(std::min({y0, y1, y2}))));
     const int maxy = std::min(s.scay1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))) - 1);
     if (minx > maxx || miny > maxy) return;
-    if (g_pix_on) [[unlikely]] if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to)
+    if (g_pix_on && !box) [[unlikely]] if (g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to)
     {
         g_pix_box[2][s.tme ? (s.bilinear ? 2 : 1) : 0][s.abe ? 1 : 0] += static_cast<std::uint64_t>(maxx - minx + 1) * static_cast<std::uint64_t>(maxy - miny + 1);
         if (s.tme) tri_state(s, static_cast<std::uint64_t>(maxx - minx + 1) * static_cast<std::uint64_t>(maxy - miny + 1));
@@ -587,7 +587,7 @@ void triangle(const Setup &s, const Vertex *v) {
             p.o = static_cast<std::uint64_t>((static_cast<I128>(c2) << f) + ((static_cast<I128>(dx) * ox + static_cast<I128>(dy) * oy) >> 4));
             return p;
         };
-        const bool flat = !s.iip;   // the colour of vertex 2 (see above)
+        const bool flat = !s.iip || box;   // the colour of vertex 2 (see above)
         pr = plane(flat ? v[2].r : v[0].r, flat ? v[2].r : v[1].r, v[2].r, tf.cf, tf.cf + 12);
         pg = plane(flat ? v[2].g : v[0].g, flat ? v[2].g : v[1].g, v[2].g, tf.cf, tf.cf + 12);
         pb = plane(flat ? v[2].b : v[0].b, flat ? v[2].b : v[1].b, v[2].b, tf.cf, tf.cf + 12);
@@ -617,8 +617,8 @@ void triangle(const Setup &s, const Vertex *v) {
             const float e0 = (x1 - px) * (y2 - py) - (x2 - px) * (y1 - py);
             const float e1 = (x2 - px) * (y0 - py) - (x0 - px) * (y2 - py);
             const float e2 = (x0 - px) * (y1 - py) - (x1 - px) * (y0 - py);
-            if (!edge_in(e0 * sg, (y1 - y2) * sg, (x2 - x1) * sg) || !edge_in(e1 * sg, (y2 - y0) * sg, (x0 - x2) * sg) ||
-                !edge_in(e2 * sg, (y0 - y1) * sg, (x1 - x0) * sg))
+            if (!box && (!edge_in(e0 * sg, (y1 - y2) * sg, (x2 - x1) * sg) || !edge_in(e1 * sg, (y2 - y0) * sg, (x0 - x2) * sg) ||
+                         !edge_in(e2 * sg, (y0 - y1) * sg, (x1 - x0) * sg)))
                 continue;
             if (tf.on) [[unlikely]] {
                 const int dx = x - minx, dy = y - miny;
@@ -656,8 +656,24 @@ void triangle(const Setup &s, const Vertex *v) {
     }
 }
 
+// PS2_GS_SPR_FIXED=1 (with PS2_GS_TRI_FIXED): a SPRITE with texture uses the integer planes of the triangle. It is the
+// reference of the FPGA GS (fpga-recomp PLAN_PERFROMANCE S6). The three vertices are (X0, Y0), (X1, Y0) and (X1, Y1).
+// The texture coordinate of the first vertex is (U0, V0), of the second (U1, V0), of the third (U1, V1). The colour,
+// the fog, Z and Q come from the second vertex of the sprite. All positions of the box are in the sprite.
+bool spr_fixed() {
+    static const bool on = [] { const char *e = std::getenv("PS2_GS_SPR_FIXED"); return e && *e == '1'; }();
+    return on;
+}
+
 void sprite(const Setup &s, const Vertex *v) {
     const Vertex &p = v[0], &q = v[1];
+    if (s.tme && spr_fixed() && tri_fixed().on) [[unlikely]] {
+        Vertex t[3] = {q, q, q};
+        t[0].x = p.x; t[0].y = p.y; t[0].u = p.u; t[0].v = p.v; t[0].s = p.s; t[0].t = p.t;
+        t[1].y = p.y; t[1].v = p.v; t[1].t = p.t;
+        triangle(s, t, true);
+        return;
+    }
     const float x0 = (static_cast<float>(p.x) - static_cast<float>(s.ofx)) / 16.0f, y0 = (static_cast<float>(p.y) - static_cast<float>(s.ofy)) / 16.0f;
     const float x1 = (static_cast<float>(q.x) - static_cast<float>(s.ofx)) / 16.0f, y1 = (static_cast<float>(q.y) - static_cast<float>(s.ofy)) / 16.0f;
     const Attr a = attr_of(s, p), b = attr_of(s, q);
