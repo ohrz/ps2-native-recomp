@@ -89,6 +89,35 @@ std::uint32_t sample(const Setup &s, float u, float v) {
     const float fx = u - static_cast<float>(x0), fy = v - static_cast<float>(y0);
     const std::uint32_t c00 = fetch(s, x0, y0), c10 = fetch(s, x0 + 1, y0), c01 = fetch(s, x0, y0 + 1), c11 = fetch(s, x0 + 1, y0 + 1);
     std::uint32_t out = 0;
+    // PS2_GS_LIN_FIXED=N (N from 1 to 8): fixed point filter with N fraction bits in each weight. The two horizontal steps
+    // are exact. Only the last step rounds to the nearest integer. This is the reference of the fixed point filter of the
+    // FPGA GS (fpga-recomp PLAN D17). PS2_GS_LIN_FIXED=T: 4 fraction bits and each step truncates (experiment).
+    static const int fixed = [] {
+        const char *e = std::getenv("PS2_GS_LIN_FIXED");
+        return !e ? 0 : *e == 'T' ? -1 : (*e >= '1' && *e <= '8') ? *e - '0' : 0;
+    }();
+    if (fixed < 0) {
+        const int wx = static_cast<int>(fx * 16.0f), wy = static_cast<int>(fy * 16.0f);
+        for (int ch = 0; ch < 32; ch += 8) {
+            const int a = static_cast<int>((c00 >> ch) & 0xFFu), b = static_cast<int>((c10 >> ch) & 0xFFu);
+            const int c = static_cast<int>((c01 >> ch) & 0xFFu), d = static_cast<int>((c11 >> ch) & 0xFFu);
+            const int top = a + (((b - a) * wx) >> 4), bottom = c + (((d - c) * wx) >> 4);
+            out |= static_cast<std::uint32_t>(top + (((bottom - top) * wy) >> 4)) << ch;
+        }
+        return out;
+    }
+    if (fixed > 0) {
+        const int n = fixed, one = 1 << n;
+        const int wx = static_cast<int>(fx * static_cast<float>(one)), wy = static_cast<int>(fy * static_cast<float>(one));
+        for (int ch = 0; ch < 32; ch += 8) {
+            const int a = static_cast<int>((c00 >> ch) & 0xFFu), b = static_cast<int>((c10 >> ch) & 0xFFu);
+            const int c = static_cast<int>((c01 >> ch) & 0xFFu), d = static_cast<int>((c11 >> ch) & 0xFFu);
+            const int top = a * one + (b - a) * wx, bottom = c * one + (d - c) * wx;          // value * 2^n, exact
+            const int r = (top * one + (bottom - top) * wy + (1 << (2 * n - 1))) >> (2 * n);   // 0 to 255
+            out |= static_cast<std::uint32_t>(r) << ch;
+        }
+        return out;
+    }
     for (int ch = 0; ch < 32; ch += 8) {
         const float a = static_cast<float>((c00 >> ch) & 0xFFu), b = static_cast<float>((c10 >> ch) & 0xFFu);
         const float c = static_cast<float>((c01 >> ch) & 0xFFu), d = static_cast<float>((c11 >> ch) & 0xFFu);
