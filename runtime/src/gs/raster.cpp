@@ -577,7 +577,8 @@ void draw(const State &st, const Vertex *v, int count) {
             return true;
         }();
         (void)win;
-        ovl::on = s.tme && g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to;
+        static const bool all = [] { const char *e = std::getenv("PS2_GS_OVLSTAT_ALL"); return e && *e == '1'; }();
+        ovl::on = (s.tme || all) && g_pix_vsyncs >= g_pix_from && g_pix_vsyncs < g_pix_to;
         ovl::prim_start = ovl::serial;
         g_ovl_cur = OvlCount{};
     }
@@ -597,7 +598,7 @@ void draw(const State &st, const Vertex *v, int count) {
         ovl::on = false;
         std::uint64_t conf = 0;
         for (const std::uint64_t h : g_ovl_cur.hist) conf += h;
-        char key[192];
+        char key[256];
         const unsigned p = st.prim & 7u;
         // Model of the page rule of the FPGA GS (gs_core, "Overlap rule"): the range of the texture pages against the
         // pages of the scissor rectangle in the frame and in the Z buffer. The address wrap at 4 MiB is not in the model.
@@ -642,6 +643,14 @@ void draw(const State &st, const Vertex *v, int count) {
                       p == 6 ? "sprite  " : p >= 3 ? "triangle" : "other   ", s.bilinear ? "bilinear" : "nearest ", s.tpsm, s.fpsm,
                       s.tbp == s.fbp ? "tex=frame" : s.tbp == s.zbp ? "tex=z    " : "tex other", s.fbmsk, s.fst ? 1 : 0, s.abe ? 1 : 0,
                       (s.zte && !s.zmsk) ? 1 : 0);
+        static const bool all2 = [] { const char *e = std::getenv("PS2_GS_OVLSTAT_ALL"); return e && *e == '1'; }();
+        if (all2) {
+            // PS2_GS_OVLSTAT_ALL=1: one line for each pixel state of all primitives (work list of the pixel path)
+            std::snprintf(key, sizeof key, "%s tme %d lin %d iip %d fpsm %02X fbmsk %08X zpsm %02X zte %d ztst %d zmsk %d ate %d atst %d afail %d date %d abe %d abcd %d%d%d%d fix %02X pabe %d fba %d fge %d",
+                          p == 6 ? "sprite  " : p >= 3 ? "triangle" : "other   ", s.tme ? 1 : 0, s.bilinear ? 1 : 0, s.iip ? 1 : 0, s.fpsm, s.fbmsk, s.zpsm,
+                          s.zte ? 1 : 0, s.ztst, s.zmsk ? 1 : 0, s.ate ? 1 : 0, s.atst, s.afail, s.date ? 1 : 0, s.abe ? 1 : 0, s.a, s.b, s.c, s.d, s.fix,
+                          s.pabe ? 1 : 0, s.fba ? 1 : 0, s.fge ? 1 : 0);
+        }
         OvlCount &c = g_ovl_tab[key];
         ++c.prims;
         c.pixels += g_ovl_cur.pixels;
