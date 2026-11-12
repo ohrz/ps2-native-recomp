@@ -436,6 +436,9 @@ std::uint8_t *qword(Unit &u, std::uint32_t index) {
     return u.data + (index & (u.data_qwords - 1)) * 16;
 }
 
+// PS2_VU_STATE: the PATH1 packets of the recorded VU1 call (see record_state)
+std::vector<std::vector<std::uint8_t>> *g_kick_tap = nullptr;
+
 void store_vi(Vu0Regs &r, unsigned index, std::uint32_t value) {
     if (index) r.vi[index] = static_cast<std::uint16_t>(value);
 }
@@ -471,6 +474,11 @@ void xgkick(Unit &u, std::uint32_t address) {
         q += take;
         count += take;
         done = eop;
+    }
+    if (g_kick_tap && u.code == g_vu1_code) {
+        std::vector<std::uint8_t> packet(static_cast<std::size_t>(count) * 16);
+        for (std::uint32_t k = 0; k < count; ++k) std::memcpy(packet.data() + 16 * k, qword(u, first + k), 16);
+        g_kick_tap->push_back(std::move(packet));
     }
     if (first + count <= qwords) gif::transfer(1, u.data + first * 16, count);
     else xgkick_wrapped(u, first, count);
@@ -1021,6 +1029,78 @@ void time_note(std::uint64_t key, std::uint64_t ticks) {
     row.ticks += ticks;
 }
 
+// PS2_VU_STATE=FILE[,EVERY[,MAX]] with PS2_VU_INTERPRET=1: writes the start state, the code and the end state of each
+// EVERY-th VU1 call (default 997, a maximum of MAX calls, default 200) in the text format of vu1_vectors.cpp of
+// fpga-recomp (firmware/recomp/hdl/vu/tb). The record "A pc" gives the start address. vu1_core_tb replays the calls.
+bool record_state(std::uint32_t pc) {
+    static const std::string spec = ps2::os::env("PS2_VU_STATE");
+    if (spec.empty()) return false;
+    static std::FILE *file = nullptr;
+    static unsigned long every = 997, limit = 200, calls = 0, written = 0;
+    if (!file) {
+        const std::size_t c1 = spec.find(',');
+        file = std::fopen(spec.substr(0, c1).c_str(), "w");
+        if (!file) return false;
+        if (c1 != std::string::npos) {
+            every = std::strtoul(spec.c_str() + c1 + 1, nullptr, 0);
+            const std::size_t c2 = spec.find(',', c1 + 1);
+            if (c2 != std::string::npos) limit = std::strtoul(spec.c_str() + c2 + 1, nullptr, 0);
+        }
+        if (!every) every = 1;
+    }
+    if (++calls % every != 0 || written >= limit) return false;
+    ++written;
+    std::FILE *f = file;
+    Vu0Regs &r = regs(1);
+    const auto put128 = [f](const char *tag, unsigned idx, const std::uint32_t *w) {
+        std::fprintf(f, "%s %u %08X%08X%08X%08X\n", tag, idx, w[3], w[2], w[1], w[0]);
+    };
+    std::fprintf(f, "P 2048\nA %04X\n", pc & 16383u);
+    for (unsigned k = 0; k < 2048; ++k) {
+        std::uint32_t lo, hi;
+        std::memcpy(&lo, g_vu1_code + 8 * k, 4);
+        std::memcpy(&hi, g_vu1_code + 8 * k + 4, 4);
+        std::fprintf(f, "C %u %08X %08X\n", k, hi, lo);
+    }
+    for (unsigned k = 1; k < 32; ++k) put128("F", k, r.vf[k].w);
+    put128("F", 32, r.acc.w);
+    for (unsigned k = 1; k < 16; ++k) std::fprintf(f, "V %u %04X\n", k, r.vi[k]);
+    std::vector<std::uint8_t> before(g_vu1_mem, g_vu1_mem + 16384);
+    for (unsigned q = 0; q < 1024; ++q) {
+        std::uint32_t w[4];
+        std::memcpy(w, g_vu1_mem + 16 * q, 16);
+        put128("M", q, w);
+    }
+    std::fprintf(f, "S %08X %08X %08X %08X %03X %03X %04X %03X %06X\nG\n", r.q, r.i, r.r, r.p, g_top & 0x3FFu, g_itop & 0x3FFu,
+                 r.mac & 0xFFFFu, r.status & 0xFFFu, r.clip & 0xFFFFFFu);
+    std::vector<std::vector<std::uint8_t>> packets;
+    g_kick_tap = &packets;
+    run_fast(1, pc);
+    g_kick_tap = nullptr;
+    for (unsigned k = 1; k < 32; ++k) put128("f", k, r.vf[k].w);
+    put128("f", 32, r.acc.w);
+    for (unsigned k = 1; k < 16; ++k) std::fprintf(f, "v %u %04X\n", k, r.vi[k]);
+    for (unsigned q = 0; q < 1024; ++q) {
+        if (std::memcmp(before.data() + 16 * q, g_vu1_mem + 16 * q, 16) == 0) continue;
+        std::uint32_t w[4];
+        std::memcpy(w, g_vu1_mem + 16 * q, 16);
+        put128("m", q, w);
+    }
+    std::fprintf(f, "s %08X %08X %08X %03X %04X %04X %06X\n", r.q, r.i, r.r, r.status & 0xFFFu, r.tpc & 0xFFFFu, r.mac & 0xFFFFu,
+                 r.clip & 0xFFFFFFu);
+    for (const auto &pk : packets) {
+        std::fprintf(f, "K %zu\n", pk.size() / 16);
+        for (std::size_t q = 0; q < pk.size() / 16; ++q) {
+            std::uint32_t w[4];
+            std::memcpy(w, pk.data() + 16 * q, 16);
+            put128("k", static_cast<unsigned>(q), w);
+        }
+    }
+    std::fprintf(f, "E\n");
+    std::fflush(f);
+    return true;
+}
+
 void run_entry(int unit, std::uint32_t pc) {
     if (unit == 1) g_trace_vu1_pc = pc;
     if (unit == 1) { static const bool log_runs = std::getenv("PS2_TRACE_VU1RUN") != nullptr; if (log_runs) std::fprintf(stderr, "[vu1-run] pc %X\n", pc); }
@@ -1109,6 +1189,7 @@ void run_entry(int unit, std::uint32_t pc) {
             std::fprintf(stderr, "\n");
         }
     }
+    if (unit == 1 && record_state(pc)) return;
     run_fast(unit, pc);
 }
 
@@ -1159,6 +1240,59 @@ ProgramFn lookup(std::uint32_t address) {
     return e.function;
 }
 
+// PS2_VU_CYCLES: cycle counts of VU1 for pipeline models of an FPGA unit (fpga-recomp, PLAN_PERFORMANCE section 6).
+// A model has the latency of the result of ADD and SUB (add), of MUL (mul), of MADD and MSUB (madd) and of the other
+// upper results (other: MAX, MINI, ABS, ITOF, FTOI), the stage at which MADD and MSUB need ACC (acc_stage), the latency
+// of a result of the lower instruction (low) and of the divide unit (div, rsqrt). Model 0 is the VU of the PS2 (the
+// cycle model of issue_cycle).
+struct CycleModel {
+    const char *name;
+    unsigned add, mul, madd, other, acc_stage, low, div, rsqrt;
+    bool ps2;
+    std::uint64_t total = 0;
+};
+CycleModel g_cycle_models[] = {
+    {"ps2", 4, 4, 4, 4, 0, 4, 7, 13, true},
+    {"a1m1", 1, 1, 2, 1, 1, 1, 7, 13, false},
+    {"a2m2", 2, 2, 4, 1, 2, 1, 14, 28, false},
+    {"a3m3", 3, 3, 6, 1, 3, 1, 14, 28, false},
+    {"a4m4", 4, 4, 8, 2, 4, 1, 14, 28, false},
+    {"a10m9", 10, 9, 19, 2, 9, 1, 48, 101, false},
+    {"u4s2", 4, 4, 4, 4, 2, 1, 14, 28, false},
+    {"u6s3", 6, 6, 6, 6, 3, 1, 14, 28, false},
+    {"u8s4", 8, 8, 8, 8, 4, 1, 14, 28, false},
+    {"u10s5", 10, 10, 10, 10, 5, 1, 14, 28, false},
+    {"u22s11", 22, 22, 22, 22, 11, 1, 48, 101, false},
+    {"u22s0", 22, 22, 22, 22, 0, 1, 48, 101, false},
+    {"u8s4-slowdiv", 8, 8, 8, 8, 4, 1, 48, 101, false},
+};
+constexpr unsigned kCycleModels = sizeof(g_cycle_models) / sizeof(g_cycle_models[0]);
+std::uint64_t g_cycle_pairs = 0;
+
+// 0: no upper result with a latency, 1: ADD or SUB, 2: MUL, 3: MADD or MSUB (reads ACC), 4: other. *acc_w: the target is ACC.
+unsigned upper_class(std::uint32_t hi, bool *acc_w) {
+    const unsigned funct = hi & 63u;
+    *acc_w = false;
+    if (funct < 0x3C) {
+        if (funct < 0x08 || funct == 0x20 || funct == 0x22 || funct == 0x24 || funct == 0x26 || funct == 0x28 || funct == 0x2C) return 1;
+        if (funct < 0x10 || funct == 0x21 || funct == 0x23 || funct == 0x25 || funct == 0x27 || funct == 0x29 || funct == 0x2D || funct == 0x2E) return 3;
+        if (funct < 0x18 || funct == 0x1D || funct == 0x1F || funct == 0x2B || funct == 0x2F) return 4;
+        return 2;  // MULbc, MULq, MULi, MUL
+    }
+    const unsigned index = ((hi >> 6) & 31u) * 4u + (funct & 3u);
+    if (index < 0x08 || index == 0x20 || index == 0x22 || index == 0x24 || index == 0x26 || index == 0x28 || index == 0x2C) { *acc_w = true; return 1; }
+    if (index < 0x10 || index == 0x21 || index == 0x23 || index == 0x25 || index == 0x27 || index == 0x29 || index == 0x2D) { *acc_w = true; return 3; }
+    if (index < 0x18 || index == 0x1D) return 4;
+    if ((index >= 0x18 && index <= 0x1C) || index == 0x1E || index == 0x2A || index == 0x2E) { *acc_w = true; return 2; }
+    return 0;  // CLIP, NOP and the free codes
+}
+
+void report_cycles() {
+    std::fprintf(stderr, "[vu-cycles] pairs %llu", static_cast<unsigned long long>(g_cycle_pairs));
+    for (const CycleModel &m : g_cycle_models) std::fprintf(stderr, " %s %llu", m.name, static_cast<unsigned long long>(m.total));
+    std::fprintf(stderr, "\n");
+}
+
 void run_fast(int n, std::uint32_t address) {
     Unit u = unit_of(n);
     Vu0Regs &r = *u.regs;
@@ -1176,6 +1310,10 @@ void run_fast(int n, std::uint32_t address) {
     static const bool count = std::getenv("PS2_VU_COUNT") != nullptr;
     static const bool record_jumps = !ps2::os::env("PS2_VU_RECORD").empty() || static_cast<bool>(g_options.on_vu_program);
     if (count && ++calls % 20000 == 0) std::fprintf(stderr, "[vu1] %llu calls, %llu instructions\n", (unsigned long long)calls, (unsigned long long)total);
+    static const bool cycles = n == 1 && std::getenv("PS2_VU_CYCLES") != nullptr;
+    static const bool cycles_exit = cycles && (std::atexit(report_cycles), true);
+    (void)cycles_exit;
+    std::uint32_t cm_vf[kCycleModels][132] = {}, cm_vi[kCycleModels][16] = {}, cm_t[kCycleModels] = {}, cm_q[kCycleModels] = {};
     BranchView view;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
@@ -1195,6 +1333,31 @@ void run_fast(int n, std::uint32_t address) {
             retire(d.use, pipe.t, vf_ready, vi_ready);
         } else {
             ++pipe.t;
+        }
+        if (cycles) {
+            bool acc_w = false;
+            const unsigned cls = upper_class(hi, &acc_w);
+            const unsigned nup = vf_use(0, hi | 0x80000000u).nw;  // the lanes that the upper instruction writes come first
+            ++g_cycle_pairs;
+            for (unsigned k = 0; k < kCycleModels; ++k) {
+                const CycleModel &m = g_cycle_models[k];
+                std::uint32_t t = cm_t[k] + 1u;
+                for (unsigned i = 0; i < d.use.nr; ++i) t = std::max(t, cm_vf[k][d.use.lanes_read[i]]);
+                for (unsigned v = d.use.vi_reads; v; v &= v - 1u) t = std::max(t, cm_vi[k][__builtin_ctz(v)]);
+                if (d.use.q_wait) t = std::max(t, cm_q[k]);
+                const unsigned lat = cls == 1 ? m.add : cls == 2 ? m.mul : cls == 3 ? m.madd : m.other;
+                if (!m.ps2) {
+                    if (cls == 3)  // ACC must be ready at the stage acc_stage
+                        for (unsigned lane = 128; lane < 132; ++lane)
+                            if (cm_vf[k][lane] > t + m.acc_stage) t = cm_vf[k][lane] - m.acc_stage;
+                    if (acc_w)
+                        for (unsigned lane = 128; lane < 132; ++lane) cm_vf[k][lane] = t + lat;
+                }
+                for (unsigned i = 0; i < d.use.nw; ++i) cm_vf[k][d.use.lanes_written[i]] = t + (i < nup ? lat : m.low);
+                if (d.use.vi_load) cm_vi[k][d.use.vi_load] = t + m.low;
+                if (d.use.q_set) cm_q[k] = t + (d.use.q_set == 7 ? m.div : m.rsqrt);
+                cm_t[k] = t;
+            }
         }
         read_q(u, pipe, r, current, hi);
         fast_upper(r, d, out);
@@ -1237,6 +1400,8 @@ void run_fast(int n, std::uint32_t address) {
         if (ending) {
             pipe.flush_q(r);
             r.tpc = pc;
+            if (cycles)
+                for (unsigned k = 0; k < kCycleModels; ++k) g_cycle_models[k].total += cm_t[k];
             return;
         }
         if (hi & 0x40000000u) ending = true;
