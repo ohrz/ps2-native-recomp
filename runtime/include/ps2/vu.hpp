@@ -4,6 +4,7 @@
 #include "fpu.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__SSE2__)
@@ -67,6 +68,16 @@ inline __attribute__((always_inline)) std::uint32_t mac_value(const Reg128 &r, u
 #else
 inline std::uint32_t mac_value(const Reg128 &r, unsigned dest) { return mac_value_generic(r, dest); }
 #endif
+
+// The MAC and status flags of the macro operations (COP2) are about a third of their instructions. Only CFC2 of the
+// registers 16 and 17 and a VU0 microprogram (its flag instructions start from these values) read them.
+// PS2_VU0_MACRO_FLAGS=0 stops them for a game that has none of these readers. A reader turns them on again
+// (macro_flags_needed in cop.cpp and vu_micro.cpp) with one line in the log: the values before it are old then.
+inline bool g_macro_flags = [] {
+    const char *e = std::getenv("PS2_VU0_MACRO_FLAGS");
+    return !(e && e[0] == '0');
+}();
+void macro_flags_needed(const char *reader);
 
 inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
     const std::uint32_t mac = mac_value(r, dest);
@@ -187,7 +198,7 @@ inline void arith(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
     Reg128 r = v.vf[fd];
     for (int i = 0; i < 4; ++i)
         if (lane(dest, i)) r.w[i] = f(i);
-    macro_flags(v, r, dest);
+    if (g_macro_flags) macro_flags(v, r, dest);
     if (fd) v.vf[fd] = r;
 }
 
@@ -196,7 +207,7 @@ inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
     Reg128 r = v.acc;
     for (int i = 0; i < 4; ++i)
         if (lane(dest, i)) r.w[i] = f(i);
-    macro_flags(v, r, dest);
+    if (g_macro_flags) macro_flags(v, r, dest);
     v.acc = r;
 }
 
@@ -205,12 +216,12 @@ inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
 // before the write, as in arith: fd can be one of the sources.
 inline void arith4(Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
     const Reg128 r = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd])));
-    macro_flags(v, r, dest);
+    if (g_macro_flags) macro_flags(v, r, dest);
     if (fd) v.vf[fd] = r;
 }
 inline void arith4_acc(Vu0Regs &v, unsigned dest, simd::u4 value) {
     const Reg128 r = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.acc)));
-    macro_flags(v, r, dest);
+    if (g_macro_flags) macro_flags(v, r, dest);
     v.acc = r;
 }
 inline simd::u4 vf4(const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }

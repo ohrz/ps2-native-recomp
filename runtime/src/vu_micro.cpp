@@ -1422,8 +1422,15 @@ void run_fast(int n, std::uint32_t address) {
     }
 }
 
+void macro_flags_needed(const char *reader) {
+    if (g_macro_flags) return;
+    g_macro_flags = true;
+    std::fprintf(stderr, "[vu0] PS2_VU0_MACRO_FLAGS=0, but the game reads the flags (%s): flags on from now, the values before are old\n", reader);
+}
+
 void run(int n, std::uint32_t address) {
     if (n == 0) {
+        macro_flags_needed("VU0 microprogram");
         static const bool report = [] {
             if (std::getenv("PS2_VU0_STATS") || std::getenv("PS2_VU0_VERIFY")) std::atexit([] {
                 std::fprintf(stderr, "[vu0] compiled %llu interpreted %llu checked %llu mismatches %llu\n",

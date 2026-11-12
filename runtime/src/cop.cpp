@@ -119,8 +119,8 @@ void start_from_ee(std::uint32_t address) {
 std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
     Vu0Regs &v = c.vu0;
     switch (reg) {
-    case 16: return v.status;
-    case 17: return v.mac;
+    case 16: vu::macro_flags_needed("CFC2 of the status"); return v.status;
+    case 17: vu::macro_flags_needed("CFC2 of the MAC flags"); return v.mac;
     case 18: return v.clip;
     case 19: return 0x2E30u;
     case 20: return v.r;
