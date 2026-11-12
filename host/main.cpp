@@ -1,6 +1,7 @@
 #include "ps2/disc.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
+#include "ps2/vu.hpp"
 #include "ps2/ee_live.hpp"
 #include "ps2/vu_live.hpp"
 
@@ -789,6 +790,7 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     // run() waited for the render thread (sync_render_thread), so this thread is idle now. std::_Exit below runs no
     // destructors: close the GS backend here, as the exit of a run without threads does (the model file, the statistics).
     ps2::close_graphics();
+    ps2::vu::exit_reports();
 #ifdef PS2_ALSA
     stop_alsa_sound();
 #endif

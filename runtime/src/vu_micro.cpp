@@ -1548,6 +1548,11 @@ __attribute__((weak)) void register_generated_vu() {}
 
 namespace ps2::vu {
 
+// A runner that ends with std::_Exit runs no atexit function: it calls this function for the report of PS2_VU_TIME.
+void exit_reports() {
+    if (std::getenv("PS2_VU_TIME") != nullptr && !time_rows().empty()) time_report();
+}
+
 // PS2_DUMP_VU1AT (see the GS draw trace): the vector registers and the 16 KiB of data memory of unit 1, as text, at one primitive.
 void trace_dump(const char *path) {
     std::FILE *f = std::fopen(path, "w");

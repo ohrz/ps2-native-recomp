@@ -13,6 +13,8 @@
 #endif
 
 namespace ps2::vu {
+// The report of PS2_VU_TIME, for a runner that ends with std::_Exit (no atexit functions).
+void exit_reports();
 
 inline bool lane(unsigned dest, int i) { return dest & (8u >> i); }
 
