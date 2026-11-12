@@ -299,6 +299,8 @@ private:
     bool clear_ = true;
     double send_ms_ = 0;  // PS2_GS_FPGA_VERBOSE=1: time in the ring writes since the last vsync
     std::chrono::steady_clock::time_point last_vsync_{};
+    bool vu1_ = false;       // PS2_VU1_FPGA=1 and the bitstream has VU1 (gs_regs.vhd: VU1_RUNS, VU1_PAIRS, VU1_UNSUP)
+    static constexpr std::uint32_t kOffVu1Runs = 0x0D0, kOffVu1Pairs = 0x0D4, kOffVu1Unsup = 0x0D8;
     bool hw_clear_ = false;  // the bitstream has MEM_CTRL CLEAR (K79): a GS reset clears the memory without IMAGE data
     gsfpga_t dev_{};
     gsfpga_region_t region_{};
@@ -367,6 +369,14 @@ Fpga::~Fpga() {
                  static_cast<unsigned long long>(n_compare_), static_cast<unsigned long long>(n_compare_bad_));
     std::fprintf(stderr, "[gs-fpga] read-back of the GS memory: %llu complete syncs, %.1f MiB from the memory region\n", static_cast<unsigned long long>(n_syncs_),
                  static_cast<double>(n_read_bytes_) / 1048576.0);
+    if (vu1_) {
+        std::uint32_t runs = 0, pairs = 0, unsup = 0;
+        gsfpga_reg_read(&dev_, kOffVu1Runs, &runs);
+        gsfpga_reg_read(&dev_, kOffVu1Pairs, &pairs);
+        gsfpga_reg_read(&dev_, kOffVu1Unsup, &unsup);
+        std::fprintf(stderr, "[gs-fpga] VU1 in the FPGA: %u programs, %u pairs (the counters have 32 bits), %u commands or words that it does not know\n", runs, pairs,
+                     unsup & 0x7FFFFFFFu);
+    }
     if (model_) Model::close(model_);  // also with a failed open: flush the dump
     gsfpga_close(&dev_);
     if (!model_) gsfpga_region_unmap(&region_);
@@ -470,6 +480,15 @@ bool Fpga::open() {
     if (!(core & GS_REGS_CORE_STATUS_PRESENT)) {
         std::fprintf(stderr, "[gs-fpga] CORE_STATUS 0x%08X: the bitstream has no drawing core (CORE_EN)\n", core);
         return false;
+    }
+    if (const char *e = std::getenv("PS2_VU1_FPGA"); e && e[0] == '1') {  // vu1_fpga.cpp sends VU1 commands: the bitstream must have VU1
+        std::uint32_t vu = 0;
+        gsfpga_reg_read(&dev_, kOffVu1Unsup, &vu);
+        if (!(vu & 0x80000000u)) {
+            std::fprintf(stderr, "[gs-fpga] VU1_UNSUP 0x%08X: the bitstream has no VU1 (GS_VU1), do not set PS2_VU1_FPGA=1\n", vu);
+            return false;
+        }
+        vu1_ = true;
     }
     if (clear_ && !model_) {  // the CPU GS starts with zero memory. A bitstream without MEM_CTRL CLEAR gives a timeout
         hw_clear_ = gsfpga_mem_clear(&dev_, kClearProbeUs) == GSFPGA_OK;
