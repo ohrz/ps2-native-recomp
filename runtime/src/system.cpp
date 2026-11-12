@@ -222,8 +222,8 @@ void latch_pads() {
 
 // The CPU time clocks of the emulation, vector unit and render threads (index: Who in thread_tune). Each thread writes its
 // clock one time at its start. PS2_TIME reads them to show how the work of a frame goes to the threads.
-std::atomic<int> g_thread_clock[3];
-std::atomic<bool> g_thread_clock_set[3];
+std::atomic<int> g_thread_clock[4];
+std::atomic<bool> g_thread_clock_set[4];
 
 void note_thread_clock(int who) {
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
@@ -255,20 +255,20 @@ void time_frames() {
     static const std::uint64_t from = std::strtoull(spec, nullptr, 10);
     static const std::uint64_t count = std::strchr(spec, ',') ? std::strtoull(std::strchr(spec, ',') + 1, nullptr, 10) : 500;
     static std::chrono::steady_clock::time_point start;
-    static double cpu_start[3];
+    static double cpu_start[4];
     if (g_frames == from) {
         gs::flush_and_wait();
         start = std::chrono::steady_clock::now();
-        for (int w = 0; w < 3; ++w) cpu_start[w] = thread_clock_ms(w);
+        for (int w = 0; w < 4; ++w) cpu_start[w] = thread_clock_ms(w);
     } else if (g_frames == from + count) {
         gs::flush_and_wait();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "[time] frames %llu-%llu: %.2f ms per frame\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(from + count), ms / static_cast<double>(count));
         // With threads (PS2_THREADS=1): the CPU time of each thread per frame. The wall time above is about the largest of them.
-        static const char *const names[3] = {"emulation", "vector units", "render"};
-        char line[160];
+        static const char *const names[4] = {"emulation", "vector units", "render", "vif"};
+        char line[200];
         int used = 0;
-        for (int w = 0; w < 3; ++w) {
+        for (int w = 0; w < 4; ++w) {
             const double end = thread_clock_ms(w);
             if (end < 0.0 || cpu_start[w] < 0.0) continue;
             used += std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used), "%s%s %.2f", used ? ", " : "", names[w], (end - cpu_start[w]) / static_cast<double>(count));
@@ -800,10 +800,10 @@ unsigned long __stdcall GetCurrentProcessorNumber(void);
 
 namespace {
 
-enum class Who { Emulation = 0, Vu = 1, Render = 2 };
+enum class Who { Emulation = 0, Vu = 1, Render = 2, Vif = 3 };
 
 struct CoreLog {
-    std::atomic<std::uint32_t> seen[3][64];
+    std::atomic<std::uint32_t> seen[4][64];
     std::uint64_t last_print = 0;
 };
 CoreLog g_core_log;
@@ -959,10 +959,16 @@ bool present_frame() { return gs::present(); }
 void init_graphics() { gs::init(); }
 void start_render_thread() { gs::start_thread(); }
 void close_graphics() { gs::close_backend(); }
-void start_vu_thread() { gs::queue::vu().start(32u << 20); }
+// PS2_VIF_THREAD=1: VIF1 (commands, UNPACK) runs on its own thread before the vector unit thread (not with VU1 in the FPGA).
+void start_vu_thread() {
+    gs::queue::vu().start(32u << 20);
+    if (os::env("PS2_VIF_THREAD") == "1" && !vu1fpga::enabled()) gs::queue::vu2().start(32u << 20);
+}
 
 void drain_vu_thread() {
-    if (gs::queue::role() != gs::queue::Role::Emulation || !gs::queue::vu_active() || gs::queue::vu().empty()) return;
+    if (gs::queue::role() != gs::queue::Role::Emulation || !gs::queue::vu_active() ||
+        (gs::queue::vu().empty() && (!gs::queue::vif_active() || gs::queue::vu2().empty())))
+        return;
     sync_vu_thread();
 }
 
@@ -971,9 +977,37 @@ std::atomic<double> g_vu_idle_ms{0.0};
 double vu_thread_idle_ms() { return g_vu_idle_ms.load(); }
 std::uint64_t vu1_interpreted_calls() { return vu::interpreted_calls(); }
 
+// The VIF thread (PS2_VIF_THREAD=1): runs VIF1 on the messages of the emulation thread and sends its results and all other
+// messages in their order to the vector unit thread. The order of the GIF data (DIRECT, XGKICK, PATH3) stays the same.
+void run_vif_thread() {
+    gs::queue::role() = gs::queue::Role::Vif;
+    gs::queue::Ring &in = gs::queue::vu();
+    gs::queue::Ring &out = gs::queue::vu2();
+    thread_tune(Who::Vif);
+    for (;;) {
+        gs::queue::Header h;
+        const std::uint8_t *payload = nullptr;
+        while (in.peek(h, payload)) {
+            switch (h.type) {
+            case gs::queue::kVif1: vif::transfer_words(1, reinterpret_cast<const std::uint32_t *>(payload), h.arg0); break;
+            case gs::queue::kVif1Write: vif::write(1, h.arg0, h.arg1); break;
+            case gs::queue::kVuReset:
+                vif::reset_vu_side();
+                out.post(gs::queue::kVuReset, h.arg0, h.arg1, payload, h.bytes);
+                break;
+            default: out.post(static_cast<gs::queue::Type>(h.type), h.arg0, h.arg1, payload, h.bytes); break;
+            }
+            in.pop(h);
+        }
+        in.wait_for_work(50);
+    }
+}
+
 void run_vu_thread() {
     gs::queue::role() = gs::queue::Role::Vu;
-    gs::queue::Ring &in = gs::queue::vu();
+    const bool vif_thread = gs::queue::vif_active();
+    if (vif_thread) std::thread(run_vif_thread).detach();
+    gs::queue::Ring &in = vif_thread ? gs::queue::vu2() : gs::queue::vu();
     thread_tune(Who::Vu);
     // PS2_VU_SPIN=<microseconds>: look for new work this long before going to sleep (a sleep and a wake-up cost a system call each)
     static const long spin_us = std::atol(os::env("PS2_VU_SPIN").c_str());
@@ -992,9 +1026,13 @@ void run_vu_thread() {
                 gs::queue::render().post(gs::queue::kGifReset, h.arg0, h.arg1, payload, h.bytes);
                 break;
             case gs::queue::kVuReset:
-                vif::reset_vu_side();
+                if (!vif_thread) vif::reset_vu_side();  // with the VIF thread, that thread resets its copy
                 vu::reset();
                 break;
+            case gs::queue::kVuData: vif::apply_data(h.arg0, h.arg1, payload); break;
+            case gs::queue::kVuCode: vif::apply_code(h.arg0, h.arg1, payload); break;
+            case gs::queue::kVuRun: vif::apply_run(h.arg0, h.arg1); break;
+            case gs::queue::kMskPath3: gif::set_path3_masked(h.arg0 != 0); break;
             case gs::queue::kVuFence:
                 g_vu_fence.fetch_add(1);
                 gs::queue::notify(g_vu_fence);

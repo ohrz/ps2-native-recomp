@@ -40,7 +40,13 @@ Unit g_vu_side;
 std::uint64_t g_commands[2][128];
 std::uint8_t g_dry_run[16384];
 
-bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu; }
+// The thread that runs the real VIF1 (g_vu_side): the vector unit thread, or the VIF thread with PS2_VIF_THREAD=1.
+bool on_vu_thread() { return gs::queue::role() == gs::queue::Role::Vu || gs::queue::role() == gs::queue::Role::Vif; }
+// The VIF thread does not touch the vector unit: it sends each result in order to the vector unit thread (apply_*).
+bool staged() { return gs::queue::role() == gs::queue::Role::Vif; }
+// The VIF thread's own copy of the VU1 data memory. UNPACK writes it, then the written qwords go to the vector unit thread.
+alignas(16) std::uint8_t g_stage[16384];
+std::vector<std::uint8_t> g_stage_out;
 bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
 Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
 
@@ -123,6 +129,22 @@ void note_unknown(int unit, std::uint32_t cmd) {
 std::uint8_t *vu_data(int unit) { return unit ? g_vu1_mem : g_vu0_mem; }
 std::uint32_t vu_qwords(int unit) { return unit ? 1024u : 256u; }
 
+// The qwords of one UNPACK of VIF1, in the order of the write: from g_stage to the vector unit thread (kVuData, apply_data).
+// The addresses follow the write cycle: after each write length (wl) of qwords the address jumps by skip.
+void send_stage(std::uint32_t first, std::uint32_t num, std::uint32_t wl, std::uint32_t skip, std::uint32_t wmask) {
+    g_stage_out.resize(static_cast<std::size_t>(num) * 16u);
+    std::uint32_t addr = first, cycle = 0;
+    for (std::uint32_t n = 0; n < num; ++n) {
+        std::memcpy(g_stage_out.data() + static_cast<std::size_t>(n) * 16u, g_stage + (addr & 1023u) * 16u, 16);
+        ++addr;
+        if (++cycle >= wl) {
+            addr += skip;
+            cycle = 0;
+        }
+    }
+    gs::queue::vu2().post(gs::queue::kVuData, (first & 1023u) | (num << 10) | (skip << 19), wl | (wmask << 16), g_stage_out.data(), num * 16u);
+}
+
 std::uint32_t element_bits(std::uint32_t vl) {
     switch (vl) {
     case 0: return 32;
@@ -173,6 +195,10 @@ void run_vu(int unit, std::uint32_t address, const Ctx &c, bool cont = false) {
         u.dbf = !u.dbf;
         u.tops = u.base + (u.dbf ? u.ofst : 0);
         if (c.dry) return;
+        if (staged()) {
+            gs::queue::vu2().post(gs::queue::kVuRun, cont ? 0x80000000u : address, u.top | (u.itop << 16), nullptr, 0);
+            return;
+        }
         if (vu1fpga::enabled()) {  // VU1 is in the FPGA: the start is a command in the GIF stream
             vu1fpga::run(address, u.top, u.itop, cont);
             return;
@@ -391,12 +417,14 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
     std::uint32_t cycle = 0;
     // VU1 in the FPGA: the UNPACK writes the view of the VIF1 and then goes to the FPGA as a DATA command.
     const bool to_fpga = unit == 1 && !dry && vu1fpga::enabled();
-    std::uint8_t *mem = dry ? g_dry_run : to_fpga ? vu1fpga::view() : vu_data(unit);
+    const bool to_stage = unit == 1 && !dry && staged();
+    std::uint8_t *mem = dry ? g_dry_run : to_fpga ? vu1fpga::view() : to_stage ? g_stage : vu_data(unit);
     const std::uint32_t first = addr, skip = cl >= wl ? cl - wl : 0u;
     const std::uint32_t wrap = vu_qwords(unit);
     if (!masked && u.mode == 0 && !(wl > cl) && !(vn == 3 && vl == 3)) {
         kFastUnpack[vl][vn][usn ? 1 : 0](mem, wrap - 1, addr, wl, cl - wl, reinterpret_cast<const std::uint8_t *>(data), num);
         if (to_fpga) vu1fpga::data(first, num, wl, skip, 0xFFFFu);
+        if (to_stage) send_stage(first, num, wl, skip, 0xFFFFu);
         u.num = 0;
         return;
     }
@@ -449,6 +477,13 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
                 if (((u.mask >> (k * 2)) & 3u) == 3u) wmask &= ~(1u << k);
         vu1fpga::data(first, num, wl, skip, wmask);
     }
+    if (to_stage) {
+        std::uint32_t wmask = 0xFFFFu;
+        if (masked)
+            for (std::uint32_t k = 0; k < 16; ++k)
+                if (((u.mask >> (k * 2)) & 3u) == 3u) wmask &= ~(1u << k);
+        send_stage(first, num, wl, skip, wmask);
+    }
     u.num = 0;
 }
 
@@ -478,16 +513,24 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     case 0x03: u.base = imm & 0x3FFu; break;
     case 0x04: u.itops = imm & 0x3FFu; break;
     case 0x05: u.mode = imm & 3u; break;
-    case 0x06: gif::set_path3_masked((imm >> 15) & 1u); break;
+    case 0x06:
+        if (staged()) gs::queue::vu2().post(gs::queue::kMskPath3, (imm >> 15) & 1u, 0, nullptr, 0);
+        else gif::set_path3_masked((imm >> 15) & 1u);
+        break;
     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
     case 0x10: case 0x11: case 0x13: break;
     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
-    case 0x17: run_vu(unit, c.dry ? 0u : vu::tpc(unit), c, true); break;
+    case 0x17: run_vu(unit, c.dry || staged() ? 0u : vu::tpc(unit), c, true); break;
     case 0x20: u.mask = data[0]; break;
     case 0x30: std::memcpy(u.row, data, 16); break;
     case 0x31: std::memcpy(u.col, data, 16); break;
     case 0x4A: {
         if (c.dry) break;
+        if (staged()) {
+            const std::uint32_t count = num ? num : 256u;
+            gs::queue::vu2().post(gs::queue::kVuCode, imm, count, data, count * 8u);
+            break;
+        }
         std::uint8_t *code = unit ? g_vu1_code : g_vu0_code;
         const std::uint32_t size = unit ? 16384u : 4096u;
         const std::uint32_t count = num ? num : 256u;
@@ -504,6 +547,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     }
     case 0x50: case 0x51:
         if (c.dry) gif::scan_signals(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
+        else if (staged()) gs::queue::vu2().post(gs::queue::kGif, 2u, imm ? imm : 0x10000u, data, (imm ? imm : 0x10000u) * 16u);
         else gif::transfer(2, reinterpret_cast<const std::uint8_t *>(data), imm ? imm : 0x10000u);
         break;
     default:
@@ -561,6 +605,43 @@ void process(int unit) {
     u.pending.erase(u.pending.begin(), u.pending.begin() + static_cast<std::ptrdiff_t>(pos));
 }
 
+}
+
+void apply_data(std::uint32_t arg0, std::uint32_t arg1, const std::uint8_t *qwords) {
+    std::uint32_t addr = arg0 & 1023u, cycle = 0;
+    const std::uint32_t num = (arg0 >> 10) & 0x1FFu, skip = (arg0 >> 19) & 0xFFu, wl = arg1 & 0x1FFu, wmask = arg1 >> 16;
+    for (std::uint32_t n = 0; n < num; ++n) {
+        std::uint8_t *to = g_vu1_mem + (addr & 1023u) * 16u;
+        const std::uint8_t *from = qwords + static_cast<std::size_t>(n) * 16u;
+        if (wmask == 0xFFFFu) {
+            std::memcpy(to, from, 16);
+        } else {
+            const std::uint32_t row = std::min<std::uint32_t>(cycle, 3u);
+            for (std::uint32_t j = 0; j < 4; ++j)
+                if ((wmask >> (row * 4 + j)) & 1u) std::memcpy(to + j * 4, from + j * 4, 4);
+        }
+        ++addr;
+        if (++cycle >= wl) {
+            addr += skip;
+            cycle = 0;
+        }
+    }
+}
+
+void apply_code(std::uint32_t address, std::uint32_t count, const std::uint8_t *pairs) {
+    bool changed = false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint8_t *at = g_vu1_code + ((address * 8u + i * 8u) & 16383u);
+        if (std::memcmp(at, pairs + i * 8u, 8) == 0) continue;
+        std::memcpy(at, pairs + i * 8u, 8);
+        changed = true;
+    }
+    if (changed) vu::code_changed(1);
+}
+
+void apply_run(std::uint32_t arg0, std::uint32_t arg1) {
+    vu::set_tops(arg1 & 0xFFFFu, arg1 >> 16);
+    vu::run(1, (arg0 & 0x80000000u) ? vu::tpc(1) : arg0);
 }
 
 void reset() {

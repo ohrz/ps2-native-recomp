@@ -9,9 +9,14 @@ namespace ps2::gs::queue {
 
 enum Type : std::uint32_t { kWrap, kGif, kGifReset, kReset, kSoftReset, kVblank, kPresent, kDownload, kVif1, kVif1Write, kVuReset, kState, kVuFence, kDownloadAsync, kPath3Idle,
                             kVu1Start,      // ctc2 to CMSAR1: arg0 is the start address of VU1 (cop.cpp), for the vector unit thread
-                            kRenderFence }; // the render thread has done all messages before this one (gs::sync_render_thread)
+                            kRenderFence,   // the render thread has done all messages before this one (gs::sync_render_thread)
+                            // From the VIF thread to the vector unit thread (PS2_VIF_THREAD=1, vif::apply):
+                            kVuData,        // UNPACK result: arg0 first qword | count << 10 | skip << 19, arg1 write length | lane mask << 16, the qwords
+                            kVuCode,        // MPG: arg0 address in pairs, arg1 count of pairs, the pairs
+                            kVuRun,         // MSCAL, MSCALF, MSCNT: arg0 address in bytes (bit 31: MSCNT, continue at TPC), arg1 TOP | ITOP << 16
+                            kMskPath3 };    // MSKPATH3: arg0 the mask bit
 
-enum class Role { Emulation, Vu, Render };
+enum class Role { Emulation, Vu, Render, Vif };
 
 struct Header {
     std::uint32_t type, bytes, arg0, arg1;
@@ -48,6 +53,10 @@ private:
 
 Ring &render();
 Ring &vu();
+// PS2_VIF_THREAD=1: the VIF thread reads vu() and sends its results and all other messages in their order to vu2(), which the vector
+// unit thread reads. Without it vu2() is not active and the vector unit thread reads vu().
+Ring &vu2();
+bool vif_active();
 Role &role();
 Ring &outbox();
 

@@ -20,5 +20,9 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count);
 bool stalled(int unit);
 std::uint32_t read(int unit, std::uint32_t reg);
 void write(int unit, std::uint32_t reg, std::uint32_t value);
+// The vector unit thread applies the results of the VIF thread (PS2_VIF_THREAD=1, gs::queue kVuData, kVuCode, kVuRun).
+void apply_data(std::uint32_t arg0, std::uint32_t arg1, const std::uint8_t *qwords);
+void apply_code(std::uint32_t address, std::uint32_t count, const std::uint8_t *pairs);
+void apply_run(std::uint32_t arg0, std::uint32_t arg1);
 
 }

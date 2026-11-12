@@ -32,7 +32,7 @@ namespace {
 
 constexpr std::uint64_t align16(std::uint64_t n) { return (n + 15) & ~15ull; }
 
-Ring g_render, g_vu;
+Ring g_render, g_vu, g_vu2;
 thread_local Role g_role = Role::Emulation;
 
 // PS2_QUEUE_STATS=1 prints, every 2 s per ring, how the hand-over behaves.
@@ -90,10 +90,13 @@ void notify(std::atomic<std::uint32_t> &value) {
 
 Ring &render() { return g_render; }
 Ring &vu() { return g_vu; }
+Ring &vu2() { return g_vu2; }
+bool vif_active() { return g_vu2.active(); }
 Role &role() { return g_role; }
 
 Ring &outbox() {
     if (g_role == Role::Emulation && g_vu.active()) return g_vu;
+    if (g_role == Role::Vif) return g_vu2;
     return g_render;
 }
 
