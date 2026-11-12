@@ -12,7 +12,8 @@
 //               (step 1), or on every step-th input. vitof against vitof_generic in the
 //               same way. clip_value against clip_value_generic and fp::div against
 //               fp::div_generic on edge floats and random floats (2^26 and 2^28 cases
-//               at step 1). The SSE4.1, SSE2 and AArch64
+//               at step 1). sfix (one lane) against vfix_generic, and vfix_generic of the
+//               vitof result against the vitof result (vurecomp 7 does not fix it). The SSE4.1, SSE2 and AArch64
 //               versions of vu_ops.hpp are the ones under test, the generic
 //               versions are the reference. Then flags_n against flags on
 //               vfix results of scattered inputs, each with the 15 dest masks
@@ -43,6 +44,11 @@ __attribute__((noinline)) v4u under_test(v4u x, int part) {
     case 5: return vitof(x, 0);
     case 6: return vitof(x, 4);
     case 7: return vitof(x, 12);
+    case 8: return vitof(x, 15);
+    case 9: return v4u{sfix(x[0]), sfix(x[1]), sfix(x[2]), sfix(x[3])};
+    case 10: return vitof(x, 0);
+    case 11: return vitof(x, 4);
+    case 12: return vitof(x, 12);
     default: return vitof(x, 15);
     }
 }
@@ -57,7 +63,13 @@ __attribute__((noinline)) v4u reference(v4u x, int part) {
     case 5: return vitof_generic(x, 0);
     case 6: return vitof_generic(x, 4);
     case 7: return vitof_generic(x, 12);
-    default: return vitof_generic(x, 15);
+    case 8: return vitof_generic(x, 15);
+    case 9: return vfix_generic(x);
+    // vurecomp 7 uses the result of ITOF as its own shadow (no vfix): vfix of it must not change it
+    case 10: return vfix_generic(vitof_generic(x, 0));
+    case 11: return vfix_generic(vitof_generic(x, 4));
+    case 12: return vfix_generic(vitof_generic(x, 12));
+    default: return vfix_generic(vitof_generic(x, 15));
     }
 }
 
@@ -87,9 +99,10 @@ std::uint32_t edge_float(std::uint32_t r) {
 
 int main(int argc, char **argv) {
     const std::uint64_t step = argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 1;
-    static const char *const kNames[9] = {"vfix", "vftoi 0", "vftoi 4", "vftoi 12", "vftoi 15", "vitof 0", "vitof 4", "vitof 12", "vitof 15"};
+    static const char *const kNames[14] = {"vfix", "vftoi 0", "vftoi 4", "vftoi 12", "vftoi 15", "vitof 0", "vitof 4", "vitof 12", "vitof 15",
+                                           "sfix", "vfix(vitof 0)", "vfix(vitof 4)", "vfix(vitof 12)", "vfix(vitof 15)"};
     int failed = 0;
-    for (int part = 0; part < 9; ++part) {
+    for (int part = 0; part < 14; ++part) {
         std::uint64_t bad = 0, checked = 0;
         for (std::uint64_t base = 0; base < (1ull << 32); base += 4 * step) {
             const auto lane = [&](std::uint64_t k) { return static_cast<std::uint32_t>(base + k * step); };

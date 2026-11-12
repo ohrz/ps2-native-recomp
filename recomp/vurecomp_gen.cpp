@@ -167,7 +167,8 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false) {
     if (target != 0) {
         u.target = target;
         u.mask = d;
-        u.normalized = vector && arithmetic;
+        // ITOF gives an integer as a float: it is a zero or a normal number (|x| >= 2^-15), thus vfix of it is the value itself.
+        u.normalized = vector && (arithmetic || kind == Itof);
     }
     if (arithmetic && !exact) {
         const auto operand = [&](unsigned reg) -> std::string {
@@ -182,8 +183,8 @@ Upper upper(std::uint32_t hi, bool flags_live, bool exact = false) {
             if (ft) u.shadow_reads.push_back(static_cast<int>(ft));
             nb = ft ? std::format("vsplat(n{}[{}])", ft, bc) : std::format("vsplat({})", vf(0, static_cast<int>(bc)));
             break;
-        case Q: nb = "vfix(vsplat(r.q))"; break;
-        default: nb = "vfix(vsplat(r.i))"; break;
+        case Q: nb = "vsplat(sfix(r.q))"; break;
+        default: nb = "vsplat(sfix(r.i))"; break;
         }
         const std::string ns = operand(fs);
         if (kind == Madd || kind == Msub) u.shadow_reads.push_back(kAcc);
@@ -297,6 +298,11 @@ struct Lower {
     // Runs after the upper instruction of the pair has committed its flags (FSSET, upstream b7371e8)
     std::string after_upper;
     int writes = -1;
+    // The new value of the shadow of `writes` without vfix of the register (generate() uses it if it can):
+    // kShCopy and kShRot: the shadow of register shadow_reg (the same lanes, or turned by one place), kShExpr: shadow_expr.
+    enum { kShNone, kShCopy, kShRot, kShExpr } shadow_kind = kShNone;
+    unsigned shadow_reg = 0, shadow_mask = 0;
+    std::string shadow_expr;
     bool reads_flags = false, reads_status = false;
     bool branch = false, jump = false;
     std::uint32_t target = 0;
@@ -329,12 +335,14 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         case 0x30:
             if (ft) l.writes = static_cast<int>(ft);
             if (ft && dest) c = std::format("vstore(r.vf[{0}], vsel(vload(r.vf[{0}]), vload(r.vf[{1}]), {2})); ", ft, fs, lane_mask(dest));
+            if (ft && dest) { l.shadow_kind = Lower::kShCopy; l.shadow_reg = fs; l.shadow_mask = dest; }
             break;
         case 0x31:
             if (ft) l.writes = static_cast<int>(ft);
             if (ft && dest) {
                 // the lanes turned by one place: x gets y, y gets z, z gets w, w gets x
                 c = std::format("{{ const v4u m = vload(r.vf[{1}]); vstore(r.vf[{0}], vsel(vload(r.vf[{0}]), v4u{{m[1], m[2], m[3], m[0]}}, {2})); }} ", ft, fs, lane_mask(dest));
+                l.shadow_kind = Lower::kShRot; l.shadow_reg = fs; l.shadow_mask = dest;
             }
             break;
         case 0x34:
@@ -368,6 +376,10 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
                 c = std::format("{{ const std::uint32_t v = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(r.vi[{}]))); ", is);
                 if (dest) c += std::format("vstore(r.vf[{0}], vsel(vload(r.vf[{0}]), vsplat(v), {1})); ", ft, lane_mask(dest));
                 c += "} ";
+                if (dest) {
+                    l.shadow_kind = Lower::kShExpr; l.shadow_mask = dest;
+                    l.shadow_expr = std::format("vsplat(sfix(static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(r.vi[{}])))))", is);
+                }
             }
             break;
         case 0x3E:
@@ -395,7 +407,9 @@ Lower lower(std::uint32_t w, std::uint32_t pc, std::uint32_t code_mask = kMask, 
         case 0x43: c = std::format("r.r = (r.r ^ r.vf[{}].w[{}]) & 0x7FFFFFu; ", fs, fsf); break;
         case 0x64:
             if (ft) l.writes = static_cast<int>(ft);
-            if (ft) for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("r.vf[{}].w[{}] = r.p; ", ft, i); break;
+            if (ft) for (int i = 0; i < 4; ++i) if (lane(dest, i)) c += std::format("r.vf[{}].w[{}] = r.p; ", ft, i);
+            if (ft && dest) { l.shadow_kind = Lower::kShExpr; l.shadow_mask = dest; l.shadow_expr = "vsplat(sfix(r.p))"; }
+            break;
         // Match the interpreter's lower(): VU0 has no TOP and reads ITOP from
         // VIF0; the no-argument helpers expose VU1's latched values.
         case 0x68: c = std::format("set_vi(r, {}, {}); ", it, unit0 ? "0u" : "vu::top()"); break;
@@ -671,7 +685,22 @@ std::string generate(const Program &p, std::string &name) {
         }
         o += body;
         const int lower_write = (hi & 0x80000000u) || !l.supported ? -1 : l.writes;
-        if (lower_write >= 0 && shadowed.count(lower_write)) o += std::format("{} = vfix(vload({})); ", shadow(lower_write), raw(lower_write));
+        if (lower_write >= 0 && shadowed.count(lower_write)) {
+            // The shadow from the shadow of the source (the same bits as vfix of the new register, vfix works on each lane alone).
+            // Not if the upper instruction of the pair writes the same register.
+            std::string value;
+            const unsigned sr = l.shadow_reg;
+            const bool src_ok = sr == 0 || shadowed.count(static_cast<int>(sr));
+            const std::string src = sr == 0 ? std::string("v4u{0u, 0u, 0u, 0x3F800000u}") : shadow(static_cast<int>(sr));
+            if (u.target != lower_write) {
+                if (l.shadow_kind == Lower::kShCopy && src_ok) value = src;
+                else if (l.shadow_kind == Lower::kShRot && src_ok) value = std::format("__builtin_shufflevector({0}, {0}, 1, 2, 3, 0)", src);
+                else if (l.shadow_kind == Lower::kShExpr) value = l.shadow_expr;
+            }
+            if (value.empty()) o += std::format("{} = vfix(vload({})); ", shadow(lower_write), raw(lower_write));
+            else if (l.shadow_mask == 0xF) o += std::format("{} = {}; ", shadow(lower_write), value);
+            else o += std::format("{0} = vsel({0}, {1}, {2}); ", shadow(lower_write), value, lane_mask(l.shadow_mask));
+        }
         if (u.target >= 0 && u.target != lower_write && shadowed.count(u.target)) {
             if (!u.normalized) o += std::format("{} = vfix(vload({})); ", shadow(u.target), raw(u.target));
             else if (u.mask == 0xF) o += std::format("{} = uv; ", shadow(u.target));
@@ -724,7 +753,7 @@ namespace ps2::vurecomp {
 
 // Bump this when the generated code changes in a way the headers do not show (a change in this file): libraries made earlier
 // are then left alone and built again (vu_live.cpp).
-const char *const kGeneratorVersion = "vurecomp 6";
+const char *const kGeneratorVersion = "vurecomp 7";
 
 Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets) {
     std::vector<Program> programs;

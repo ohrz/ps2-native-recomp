@@ -586,6 +586,13 @@ PS2_VU_INLINE v4u vsplat(std::uint32_t x) { return v4u{x, x, x, x}; }
 PS2_VU_INLINE v4u vsel(v4u old, v4u now, v4u mask) { return (now & mask) | (old & ~mask); }
 // What the vector units do to every number they take in or give out: an exponent of 255 is an ordinary number that is cut
 // down to the largest float (0x7F7FFFFF), and a denormal becomes a zero with its sign.
+// vfix of one lane, in plain integer code: the compiler folds it for a constant (LOI) and it is shorter than vfix of a splat.
+PS2_VU_INLINE std::uint32_t sfix(std::uint32_t x) {
+    const std::uint32_t e = x & 0x7F800000u;
+    if (!e) return x & 0x80000000u;
+    if (e == 0x7F800000u) return (x & 0x80000000u) | 0x7F7FFFFFu;
+    return x;
+}
 PS2_VU_INLINE v4u vfix_generic(v4u x) {
     const v4i clamped = __builtin_elementwise_min((v4i)(x & 0x7FFFFFFFu), (v4i){0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF, 0x7F7FFFFF});
     const v4i normal = (v4f)clamped >= (v4f)(v4i){0x00800000, 0x00800000, 0x00800000, 0x00800000};
