@@ -89,13 +89,30 @@ struct Result {
     bool invalid;
 };
 
-inline Result div(std::uint32_t a, std::uint32_t b) {
+inline Result div_generic(std::uint32_t a, std::uint32_t b) {
     a = flush(a);
     b = flush(b);
     const std::uint32_t sign = (a ^ b) & kSign;
     if (!(b & kAbs)) return {sign | kAbs, true};
     if (!(a & kAbs)) return {sign, false};
     return {from_double(to_double(a) / to_double(b)), false};
+}
+
+// The same as div_generic, which cuts the quotient toward zero (the double quotient cannot round over a step of 24 bits:
+// a quotient that is not exact is at least 2^-48 of its value away from each float). The division uses only the two
+// mantissas, each with the exponent 127 (values from 1 to 2), so no step can overflow or underflow, and the exponent 255 of
+// the VU is an ordinary number. A float division rounds to the nearest float. If that is above the exact quotient, the
+// remainder (exact with a fused multiply-add) is negative, and the float below is the result. pack() then sets the exponent
+// with the same limits as from_double(). The float division is about two times faster than the double division on the
+// Cortex-A53. Test: tests/vu_vfix_neon.cpp (edges and random inputs against div_generic).
+inline Result div(std::uint32_t a, std::uint32_t b) {
+    const int ea = static_cast<int>(exponent(a)), eb = static_cast<int>(exponent(b));
+    if (!ea || !eb) return div_generic(a, b);
+    const float x = std::bit_cast<float>(kOne | (a & 0x7FFFFFu)), y = std::bit_cast<float>(kOne | (b & 0x7FFFFFu));
+    const float q = x / y;
+    std::uint32_t bits = std::bit_cast<std::uint32_t>(q);
+    if (std::fma(-q, y, x) < 0.0f) --bits;
+    return {pack((a ^ b) & kSign, ea - eb + static_cast<int>(exponent(bits)), bits), false};
 }
 
 inline std::uint32_t sqrt(std::uint32_t a) {

@@ -699,7 +699,7 @@ PS2_VU_INLINE v4u vftoi(v4u x, int fraction) {
 #else
 PS2_VU_INLINE v4u vftoi(v4u x, int fraction) { return vftoi_generic(x, fraction); }
 #endif
-PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
+PS2_VU_INLINE v4u vitof_generic(v4u x, int fraction) {
     const v4i v = (v4i)x;
     v4f f = __builtin_convertvector(v, v4f);
     if (__builtin_reduce_or((v4i)(x + 0x01000000u > 0x02000000u))) {
@@ -710,6 +710,28 @@ PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
     }
     return (v4u)(f * (1.0f / static_cast<float>(1u << fraction)));
 }
+#if defined(__aarch64__)
+// ITOF cuts toward zero. The magnitude keeps only its 24 highest bits (CLZ finds them), so the conversion is exact and its
+// rounding mode does not matter. SCVTF with fraction bits divides by 2^fraction in the same step (a power of two, exact).
+// No branch: the fight of GoW2 converts large integers often, and the branch of vitof_generic then runs its slow path.
+// The same as vitof_generic on every one of the 2^32 inputs for each of the four fractions (tests/vu_vfix_neon.cpp).
+PS2_VU_INLINE v4u vitof(v4u x, int fraction) {
+    const int32x4_t v = (int32x4_t)x;
+    const uint32x4_t magnitude = (uint32x4_t)vabsq_s32(v);
+    const int32x4_t drop = vmaxq_s32(vsubq_s32(vdupq_n_s32(8), (int32x4_t)vclzq_u32(magnitude)), vdupq_n_s32(0));
+    const uint32x4_t cut = vshlq_u32(vshlq_u32(magnitude, vnegq_s32(drop)), drop);
+    const int32x4_t value = vbslq_s32(vcltzq_s32(v), vnegq_s32((int32x4_t)cut), (int32x4_t)cut);
+    switch (fraction) {
+    case 0: return (v4u)vcvtq_f32_s32(value);
+    case 4: return (v4u)vcvtq_n_f32_s32(value, 4);
+    case 12: return (v4u)vcvtq_n_f32_s32(value, 12);
+    case 15: return (v4u)vcvtq_n_f32_s32(value, 15);
+    default: return vitof_generic(x, fraction);
+    }
+}
+#else
+PS2_VU_INLINE v4u vitof(v4u x, int fraction) { return vitof_generic(x, fraction); }
+#endif
 
 PS2_VU_INLINE void flags(Vu0Regs &r, const Reg128 &v, unsigned dest) {
     std::uint32_t mac = 0;
@@ -797,7 +819,23 @@ PS2_VU_INLINE void flags_n(Vu0Regs &r, v4u v, unsigned dest) {
 }
 #endif
 
+// The CLIP judgement of the compiled programs: the same as clip_value_generic, with the three lanes in one vector
+// (fp::key of each lane: flush, then the magnitude with the sign as an integer).
 PS2_VU_INLINE std::uint32_t clip_value(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
+    const std::int32_t lim = fp::key(w & fp::kAbs);
+    v4u x;
+    std::memcpy(&x, &s, 16);
+    const v4u flushed = (v4u)((v4i)(x & 0x7F800000u) == 0) & 0x80000000u;
+    const v4u kept = x & (flushed | (v4u)((v4i)(x & 0x7F800000u) != 0));
+    const v4i magnitude = (v4i)(kept & 0x7FFFFFFFu);
+    const v4i key = (v4i)((v4u)(magnitude ^ ((v4i)kept >> 31)) - (v4u)((v4i)kept >> 31));
+    const v4u above = (v4u)(key > lim) & v4u{1u, 4u, 16u, 0u};
+    const v4u below = (v4u)(key < -lim) & v4u{2u, 8u, 32u, 0u};
+    const std::uint32_t f = __builtin_reduce_or(above | below);
+    return ((r.clip << 6) | f) & 0xFFFFFFu;
+}
+
+PS2_VU_INLINE std::uint32_t clip_value_generic(const Vu0Regs &r, const Reg128 &s, std::uint32_t w) {
     const std::int32_t lim = fp::key(w & fp::kAbs);
     std::uint32_t f = 0;
     for (int i = 0; i < 3; ++i) {
