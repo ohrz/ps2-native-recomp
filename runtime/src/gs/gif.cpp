@@ -296,6 +296,10 @@ void render_reset() {
 }
 
 void render(int path, const std::uint8_t *data, std::uint32_t qwc) {
+    if (path == kVu1Path) {  // a VU1 command (vu1_fpga.cpp): only the backend gets it, as PATH1 data
+        if (gs::tap::Backend *b = gs::tap::backend()) b->gif(1, data, qwc);
+        return;
+    }
     if (gs::tap::Backend *b = gs::tap::backend()) b->gif(path, data, qwc);
     GsSink sink{path};
     walk(g_paths[path], data, qwc, sink);
@@ -327,6 +331,14 @@ void transfer(int path, const std::uint8_t *data, std::uint32_t qwc) {
 }
 
 void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc) { scan(g_scan[path], data, qwc); }
+
+void vu1_command(const std::uint8_t *data, std::uint32_t qwc) {
+    if (!gs::queue::active()) {
+        render(kVu1Path, data, qwc);
+        return;
+    }
+    gs::queue::post(gs::queue::kGif, static_cast<std::uint32_t>(kVu1Path), qwc, data, qwc * 16, gs::queue::role() == gs::queue::Role::Vu);
+}
 
 bool busy(int path) { return g_paths[path].active; }
 

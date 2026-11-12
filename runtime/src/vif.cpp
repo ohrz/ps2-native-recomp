@@ -4,6 +4,7 @@
 #include "gs/gif.hpp"
 #include "gs/queue.hpp"
 #include "hw.hpp"
+#include "vu1_fpga.hpp"
 #include "vu_micro.hpp"
 
 #include "ps2/state.hpp"
@@ -164,7 +165,7 @@ struct Ctx {
     bool dry;
 };
 
-void run_vu(int unit, std::uint32_t address, const Ctx &c) {
+void run_vu(int unit, std::uint32_t address, const Ctx &c, bool cont = false) {
     Unit &u = c.u;
     if (unit == 1) {
         u.top = u.tops;
@@ -172,6 +173,10 @@ void run_vu(int unit, std::uint32_t address, const Ctx &c) {
         u.dbf = !u.dbf;
         u.tops = u.base + (u.dbf ? u.ofst : 0);
         if (c.dry) return;
+        if (vu1fpga::enabled()) {  // VU1 is in the FPGA: the start is a command in the GIF stream
+            vu1fpga::run(address, u.top, u.itop, cont);
+            return;
+        }
         vu::set_tops(u.top, u.itop);
     } else {
         u.itop = u.itops;  // VU0 reads it from here (vif::itop); VU1's TOP and ITOP are not VU0's to change
@@ -384,10 +389,14 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
         return raw;
     };
     std::uint32_t cycle = 0;
-    std::uint8_t *mem = dry ? g_dry_run : vu_data(unit);
+    // VU1 in the FPGA: the UNPACK writes the view of the VIF1 and then goes to the FPGA as a DATA command.
+    const bool to_fpga = unit == 1 && !dry && vu1fpga::enabled();
+    std::uint8_t *mem = dry ? g_dry_run : to_fpga ? vu1fpga::view() : vu_data(unit);
+    const std::uint32_t first = addr, skip = cl >= wl ? cl - wl : 0u;
     const std::uint32_t wrap = vu_qwords(unit);
     if (!masked && u.mode == 0 && !(wl > cl) && !(vn == 3 && vl == 3)) {
         kFastUnpack[vl][vn][usn ? 1 : 0](mem, wrap - 1, addr, wl, cl - wl, reinterpret_cast<const std::uint8_t *>(data), num);
+        if (to_fpga) vu1fpga::data(first, num, wl, skip, 0xFFFFu);
         u.num = 0;
         return;
     }
@@ -433,6 +442,13 @@ void unpack(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &c
             cycle = 0;
         }
     }
+    if (to_fpga) {
+        std::uint32_t wmask = 0xFFFFu;  // a lane with the mask value 3 keeps its value
+        if (masked)
+            for (std::uint32_t k = 0; k < 16; ++k)
+                if (((u.mask >> (k * 2)) & 3u) == 3u) wmask &= ~(1u << k);
+        vu1fpga::data(first, num, wl, skip, wmask);
+    }
     u.num = 0;
 }
 
@@ -466,7 +482,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
     case 0x10: case 0x11: case 0x13: break;
     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
-    case 0x17: run_vu(unit, c.dry ? 0u : vu::tpc(unit), c); break;
+    case 0x17: run_vu(unit, c.dry ? 0u : vu::tpc(unit), c, true); break;
     case 0x20: u.mask = data[0]; break;
     case 0x30: std::memcpy(u.row, data, 16); break;
     case 0x31: std::memcpy(u.col, data, 16); break;
@@ -483,6 +499,7 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
             changed = true;
         }
         if (changed) vu::code_changed(unit);
+        if (unit == 1 && vu1fpga::enabled()) vu1fpga::code(imm & 0x7FFu, count);
         break;
     }
     case 0x50: case 0x51:
@@ -559,6 +576,7 @@ void reset_vu_side() {
 std::uint32_t itop(int unit) { return g_units[unit].itop; }
 
 void stats() {
+    vu1fpga::stats();
     for (int u = 0; u < 2; ++u) {
         std::fprintf(stderr, "[vif%d]", u);
         for (int op = 0; op < 128; ++op)

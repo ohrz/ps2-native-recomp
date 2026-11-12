@@ -2,6 +2,7 @@
 #include "dmac.hpp"
 #include "hw.hpp"
 #include "vif.hpp"
+#include "vu1_fpga.hpp"
 #include "vu_micro.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/system.hpp"
@@ -104,6 +105,10 @@ void start_from_ee(std::uint32_t address) {
         }
     if (!ends) {
         std::fprintf(stderr, "[vu1] program at 0x%04X never ends, not started\n", (address * 8u) & 16383u);
+        return;
+    }
+    if (vu1fpga::enabled()) {
+        vu1fpga::start(address * 8u);
         return;
     }
     vu::run(1, address * 8u);

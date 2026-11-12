@@ -15,6 +15,9 @@ void stats();
 void transfer(int path, const std::uint8_t *data, std::uint32_t qwc);
 void render(int path, const std::uint8_t *data, std::uint32_t qwc);
 void render_reset();
+// A VU1 command for the FPGA (vu1_fpga.cpp), in the order of the GIF data. The render side gives it only to the GS backend.
+constexpr int kVu1Path = 4;
+void vu1_command(const std::uint8_t *data, std::uint32_t qwc);
 void scan_signals(int path, const std::uint8_t *data, std::uint32_t qwc);
 bool busy(int path);
 std::uint32_t read(std::uint32_t a);
