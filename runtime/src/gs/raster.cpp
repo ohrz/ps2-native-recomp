@@ -705,8 +705,14 @@ void line(const Setup &s, const Vertex *v) {
     const int steps = static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0)));
     for (int i = 0; i < std::max(steps, 1); ++i) {
         const float t = steps ? static_cast<float>(i) / static_cast<float>(steps) : 0.0f;
-        plot(s, static_cast<int>(std::lround(x0 + (x1 - x0) * t)), static_cast<int>(std::lround(y0 + (y1 - y0) * t)),
-             lerp3(a, b, b, 1.0f - t, t, 0.0f));
+        Attr at = lerp3(a, b, b, 1.0f - t, t, 0.0f);
+        if (tri_fixed().on) {
+            // PS2_GS_TRI_FIXED: the integer rule of the FPGA GS (gs_line.vhd, rule 9): z0 + sign * floor(|z1 - z0| * i / steps)
+            const std::uint64_t z0 = v[0].z, z1 = v[1].z, mag = z1 >= z0 ? z1 - z0 : z0 - z1;
+            const std::uint64_t m = steps ? mag * static_cast<std::uint64_t>(i) / static_cast<std::uint64_t>(steps) : 0;
+            at.z = static_cast<double>(z1 >= z0 ? z0 + m : z0 - m);
+        }
+        plot(s, static_cast<int>(std::lround(x0 + (x1 - x0) * t)), static_cast<int>(std::lround(y0 + (y1 - y0) * t)), at);
     }
 }
 
