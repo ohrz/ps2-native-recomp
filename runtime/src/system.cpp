@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include "vu1_fpga.hpp"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -622,6 +623,7 @@ bool load_state(const std::uint8_t *data, std::size_t size) {
         state::Reader r(data, size);
         machine_state(r);
         g_resumed = true;
+        vu1fpga::resync();
         std::fprintf(stderr, "[state] loaded frame %llu\n", static_cast<unsigned long long>(g_frames));
         return true;
     } catch (const std::exception &e) {

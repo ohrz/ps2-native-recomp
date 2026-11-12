@@ -43,6 +43,9 @@ void data(std::uint32_t addr, std::uint32_t num, std::uint32_t wl, std::uint32_t
 void run(std::uint32_t pc, std::uint32_t top, std::uint32_t itop, bool cont);
 // Start from the EE (ctc2 to CMSAR1): TOP and ITOP keep the values of the last start.
 void start(std::uint32_t pc);
+// After a saved state was loaded: the micro memory and the data memory of the state go to the unit as CODE and DATA commands.
+// The registers of VU1 (VF, VI, flags) do not go to the unit.
+void resync();
 void stats();
 
 }

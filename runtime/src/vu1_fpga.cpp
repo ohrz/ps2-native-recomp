@@ -21,6 +21,7 @@
 #include "gs/gif.hpp"
 #include "hw.hpp"
 #include "vu_micro.hpp"
+#include "ps2/vu_ops.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -151,6 +152,18 @@ void run(std::uint32_t pc, std::uint32_t top, std::uint32_t itop, bool cont) {
 }
 
 void start(std::uint32_t pc) { run(pc, g_top, g_itop, false); }
+
+void resync() {
+    if (!enabled()) return;
+    std::memcpy(g_view, g_vu1_mem, sizeof g_view);
+    std::memcpy(g_unit, g_vu1_mem, sizeof g_unit);
+    g_top = vu::top();
+    g_itop = vu::itop();
+    if (mode() == Mode::model) return;  // the model uses the memories of the state
+    for (std::uint32_t first = 0; first < 2048u; first += 256u) code(first, 256u);
+    for (std::uint32_t addr = 0; addr < 1024u; addr += 256u) data(addr, 256u, 1u, 0u, 0xFFFFu);
+    std::fprintf(stderr, "[vu1-fpga] saved state: the micro memory and the data memory go to the unit\n");
+}
 
 void stats() {
     if (!enabled()) return;
