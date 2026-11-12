@@ -13,12 +13,15 @@
 #include "dump.hpp"
 
 #include "../hw.hpp"
+#include "gs.hpp"
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 static_assert(std::endian::native == std::endian::little, "the GS dump format is little endian (docs/gs-dump.md)");
 
@@ -94,9 +97,49 @@ public:
             std::fprintf(stderr, "[gs] PS2_GS_DUMP: write error (disk full?), the dump is not complete\n");
         }
     }
+    // A saved state replaced GS memory and the registers of the CPU GS. The dump gets both as GIF data of PATH3: GS memory
+    // as one IMAGE transfer (PSMCT32, 1024 x 1024 pixels at block 0, that is each word of the 4 MiB), then the registers.
+    // Not in the dump: the CLUT buffer (it comes back with the next CLUT load) and an open GIF tag or vertex queue.
     void state_loaded() override {
-        put(kStateLoaded, 0, nullptr, 0);
-        std::fprintf(stderr, "[gs] PS2_GS_DUMP: a saved state was loaded, a replay of this dump stops there\n");
+        const State &s = g_state;
+        std::vector<std::uint8_t> q;
+        const auto qw = [&q](std::uint64_t lo, std::uint64_t hi) {
+            const std::size_t at = q.size();
+            q.resize(at + 16);
+            std::memcpy(q.data() + at, &lo, 8);
+            std::memcpy(q.data() + at + 8, &hi, 8);
+        };
+        const auto regs_packet = [&qw](const std::pair<std::uint32_t, std::uint64_t> *regs, std::uint32_t n) {
+            qw(n | (1ull << 15) | (1ull << 60), 0xEu);
+            for (std::uint32_t i = 0; i < n; ++i) qw(regs[i].second, regs[i].first);
+        };
+        const std::pair<std::uint32_t, std::uint64_t> xfer[] = {{0x50, 16ull << 48}, {0x51, 0}, {0x52, 1024ull | (1024ull << 32)}, {0x53, 0}};
+        regs_packet(xfer, 4);
+        const std::uint32_t total = 1024u * 1024u / 4u;  // quadwords of the image
+        for (std::uint32_t done = 0; done < total;) {
+            const std::uint32_t n = std::min<std::uint32_t>(total - done, 0x7FFFu);
+            qw(n | (done + n == total ? 1ull << 15 : 0ull) | (2ull << 58), 0);
+            for (std::uint32_t i = done; i < done + n; ++i) {
+                std::uint32_t px[4];
+                for (std::uint32_t k = 0; k < 4; ++k) px[k] = read_pixel(0, 0, 16, (i * 4 + k) % 1024u, (i * 4 + k) / 1024u);
+                qw(px[0] | (static_cast<std::uint64_t>(px[1]) << 32), px[2] | (static_cast<std::uint64_t>(px[3]) << 32));
+            }
+            done += n;
+        }
+        const std::uint64_t cld_off = ~(7ull << 61);  // TEX0 without CLD: no CLUT load from the state record
+        const std::pair<std::uint32_t, std::uint64_t> regs[] = {
+            {0x1B, s.prmode}, {0x1A, s.prmodecont}, {0x02, s.st}, {0x03, s.uv}, {0x0A, s.fog}, {0x1C, s.texclut}, {0x22, s.scanmsk},
+            {0x3B, s.texa}, {0x3D, s.fogcol}, {0x44, s.dimx}, {0x45, s.dthe}, {0x46, s.colclamp}, {0x49, s.pabe},
+            {0x06, s.ctx[0].tex0 & cld_off}, {0x07, s.ctx[1].tex0 & cld_off}, {0x08, s.ctx[0].clamp}, {0x09, s.ctx[1].clamp},
+            {0x14, s.ctx[0].tex1}, {0x15, s.ctx[1].tex1}, {0x18, s.ctx[0].xyoffset}, {0x19, s.ctx[1].xyoffset},
+            {0x34, s.ctx[0].miptbp1}, {0x35, s.ctx[1].miptbp1}, {0x36, s.ctx[0].miptbp2}, {0x37, s.ctx[1].miptbp2},
+            {0x40, s.ctx[0].scissor}, {0x41, s.ctx[1].scissor}, {0x42, s.ctx[0].alpha}, {0x43, s.ctx[1].alpha},
+            {0x47, s.ctx[0].test}, {0x48, s.ctx[1].test}, {0x4A, s.ctx[0].fba}, {0x4B, s.ctx[1].fba},
+            {0x4C, s.ctx[0].frame}, {0x4D, s.ctx[1].frame}, {0x4E, s.ctx[0].zbuf}, {0x4F, s.ctx[1].zbuf},
+            {0x50, s.bitbltbuf}, {0x51, s.trxpos}, {0x52, s.trxreg}, {0x00, s.prim}, {0x01, s.rgbaq}};
+        regs_packet(regs, sizeof regs / sizeof regs[0]);
+        put(kGif, 3, q.data(), static_cast<std::uint32_t>(q.size()));
+        std::fprintf(stderr, "[gs] PS2_GS_DUMP: a saved state was loaded, GS memory and the registers go into the dump (not the CLUT buffer)\n");
     }
 
 private:

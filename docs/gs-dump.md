@@ -69,7 +69,7 @@ Records follow the header. Each record has a header of 8 bytes and a payload:
 | 2 | READ | 0 | Number of quadwords (32 bits) |
 | 3 | RESET | 0 GS, 1 soft (CSR), 2 GIF | None |
 | 4 | VSYNC | 0 | 64 bytes: frame (64 bits), PMODE, SMODE2, DISPFB1, DISPFB2, DISPLAY1, DISPLAY2 (64 bits each), mode of SetGsCrt (32 bits), PAL (32 bits) |
-| 5 | STATE LOADED | 0 | None. The run loaded a saved state here. A replay stops with an error |
+| 5 | STATE LOADED | 0 | None. Dumps of earlier versions: the run loaded a saved state here. A replay stops with an error |
 
 A reader steps over a record with an unknown type. The length gives the start of the next record.
 A reader refuses a record with a wrong length for its type and a length past the end of the file.
@@ -78,9 +78,11 @@ If the file ends inside a record, `ps2gsreplay` gives a warning and replays the 
 
 ## Limits
 
-- A dump starts at the start of the runtime. It has no saved state. A dump from a save state is not possible now.
-- To save a state does not change the dump. To load a state (`--load-state`, quick load) writes a STATE LOADED record.
-  The dump does not contain the loaded state. Thus a replay stops at that record.
+- To save a state does not change the dump. To load a state (`--load-state`, quick load) writes a GIF record of PATH3
+  with the loaded state: GS memory as one IMAGE transfer (PSMCT32, 1024 x 1024 pixels at block 0) and a packet with the
+  registers. Thus a dump of a run that starts with `--load-state` is complete, and a replay gives the pictures of the run.
+- The state record does not have the CLUT buffer and an open GIF tag or vertex queue of the state. The CLUT buffer comes
+  back with the next CLUT load.
 - The pictures of the replay are byte for byte the same as the pictures of `ps2run --frames-dir` without the render
   thread. With the render thread (window, `PS2_THREADS`), the live picture reads the SetGsCrt mode and the PAL flag
   when it is drawn, but the dump has the values of the vertical blank. The last frame before the end of a run can also
