@@ -573,13 +573,16 @@ std::string generate(const Program &p, std::string &name) {
         }
         return s;
     };
+    // The MAC and status flags are not live at the end of a program (vurecomp 8). A program without a flag reader computes no
+    // flags at all, thus the next program cannot read the flags of the program before it. A program that reads the status
+    // (FSAND, FSEQ, FSOR, FSSET) computes all flags (any_status).
     for (std::uint32_t pc : pcs) live_in[pc] = false;
     for (bool changed = true; changed;) {
         changed = false;
         for (auto it = pcs.rbegin(); it != pcs.rend(); ++it) {
             const std::uint32_t pc = *it;
             bool out = false;
-            for (std::int64_t s : successors(pc)) out = out || s < 0 || !in.count(static_cast<std::uint32_t>(s)) || live_in[static_cast<std::uint32_t>(s)];
+            for (std::int64_t s : successors(pc)) out = out || (s >= 0 && in.count(static_cast<std::uint32_t>(s)) && live_in[static_cast<std::uint32_t>(s)]);
             const std::uint32_t hi = word(p.code, pc + 4);
             bool reader_near = false;
             for (std::uint32_t k = 1; k <= 3; ++k) {
@@ -649,7 +652,7 @@ std::string generate(const Program &p, std::string &name) {
     for (std::uint32_t pc : pcs) {
         const std::uint32_t lo = word(p.code, pc), hi = word(p.code, pc + 4);
         bool out_live = false;
-        for (std::int64_t s : successors(pc)) out_live = out_live || s < 0 || !in.count(static_cast<std::uint32_t>(s)) || live_in[static_cast<std::uint32_t>(s)];
+        for (std::int64_t s : successors(pc)) out_live = out_live || (s >= 0 && in.count(static_cast<std::uint32_t>(s)) && live_in[static_cast<std::uint32_t>(s)]);
         const Upper u = upper(hi, any_status ? true : (any_flags && out_live), p.unit == 0);
         const Lower &l = lowers[pc];
         std::string body;
@@ -753,7 +756,7 @@ namespace ps2::vurecomp {
 
 // Bump this when the generated code changes in a way the headers do not show (a change in this file): libraries made earlier
 // are then left alone and built again (vu_live.cpp).
-const char *const kGeneratorVersion = "vurecomp 7";
+const char *const kGeneratorVersion = "vurecomp 8";
 
 Result generate_files(std::vector<Input> inputs, const fs::path &out_dir, std::uint64_t live_stamp, std::size_t per_file, bool with_targets) {
     std::vector<Program> programs;
