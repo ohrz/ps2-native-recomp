@@ -144,7 +144,7 @@ PS2_VU_SIMD_INLINE u4 pack(u4 sign, i4 e, u4 m) {
 PS2_VU_SIMD_INLINE u4 flush(u4 x) { return sel((x & 0x7F800000u) == 0u, x & 0x80000000u, x); }
 
 // fp::add for each lane
-PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
+PS2_VU_SIMD_INLINE u4 add4_exact(u4 a, u4 b) {
     a = flush(a);
     b = flush(b);
     const u4 aa = a & 0x7FFFFFFFu, ba = b & 0x7FFFFFFFu;
@@ -173,10 +173,9 @@ PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
     return sel(ba == 0u, sel(aa != 0u, a, a & b), r);
 }
 
-PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4(a, b ^ 0x80000000u); }
 
 // fp::mul for each lane
-PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
+PS2_VU_SIMD_INLINE u4 mul4_exact(u4 a, u4 b) {
     const u4 sign = (a ^ b) & 0x80000000u;
     const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
     const u4w m = __builtin_convertvector((a & 0x7FFFFFu) | 0x800000u, u4w) * __builtin_convertvector((b & 0x7FFFFFu) | 0x800000u, u4w);
@@ -187,6 +186,61 @@ PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
     const u4 r = pack(sign, e, sel(top, t >> 1, t));
     return sel((ea == 0u) | (eb == 0u), sign, r);
 }
+
+#if defined(__aarch64__)
+// The float unit of the A53 gives the same bits as fp::add and fp::mul in the mode "round toward zero" with "flush to zero" (FZ):
+// - fp::mul cuts the exact product to 24 bits. That is the product rounded toward zero. FZ gives a zero with the sign for a zero
+//   exponent at the input and for a result below the smallest normal float, as pack() does.
+// - fp::add cuts the smaller operand below the guard bit before the add: for an exponent difference d it loses d - 1 bits, for
+//   d >= 25 all bits. cut() clears these bits first. Then the sum of the two operands is exact before the rounding, and the
+//   rounding toward zero gives the bits of fp::add (also the +0 of x - x and the sign of the zeros).
+// - The VU has no infinity and no NaN: the exponent 255 is a number, and a result above the largest float is the largest value
+//   with the exponent 255. A lane with an input exponent of 254 or more (add), or 255 or a product exponent of 254 or more (mul),
+//   thus goes to the exact form (add4_exact, mul4_exact). These do not occur in the GoW2 fight.
+// The FPCR has the mode only between the two MSR instructions. The "+w" operands tie the float operation to them, so the compiler
+// cannot move it out. Use these functions only in functions that have no other float operation (the macro instructions).
+// Test: tests/vu_macro_simd.cpp (special values and random pairs against fp::add and fp::mul).
+PS2_VU_SIMD_INLINE bool any_lane(i4 m) { return vmaxvq_u32((uint32x4_t)m) != 0u; }
+PS2_VU_SIMD_INLINE void cut(u4 &a, u4 &b) {
+    const i4 d = (i4)((a >> 23) & 0xFFu) - (i4)((b >> 23) & 0xFFu);
+    const i4 all = {31, 31, 31, 31}, none = {0, 0, 0, 0};
+    const i4 kb = d >= 25 ? all : __builtin_elementwise_max(d - 1, none);
+    const i4 ka = -d >= 25 ? all : __builtin_elementwise_max(-d - 1, none);
+    b &= ~((splat(1u) << (u4)kb) - 1u);
+    a &= ~((splat(1u) << (u4)ka) - 1u);
+}
+PS2_VU_SIMD_INLINE std::uint64_t fpcr_rz() {
+    std::uint64_t old;
+    asm volatile("mrs %0, fpcr" : "=r"(old));
+    return old;
+}
+PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
+    const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+    if (__builtin_expect(any_lane((ea >= 254u) | (eb >= 254u)), 0)) return add4_exact(a, b);
+    cut(a, b);
+    const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
+    f4 fa = (f4)a, fb = (f4)b;
+    asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
+    f4 r = fa + fb;
+    asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
+    return (u4)r;
+}
+PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
+    const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
+    if (__builtin_expect(any_lane((ea == 255u) | (eb == 255u) | (ea + eb >= 381u)), 0)) return mul4_exact(a, b);
+    const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
+    f4 fa = (f4)a, fb = (f4)b;
+    asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
+    f4 r = fa * fb;
+    asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
+    return (u4)r;
+}
+#else
+PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) { return add4_exact(a, b); }
+PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) { return mul4_exact(a, b); }
+#endif
+
+PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4(a, b ^ 0x80000000u); }
 
 #undef PS2_VU_SIMD_INLINE
 
