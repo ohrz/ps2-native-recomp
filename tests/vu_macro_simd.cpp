@@ -13,6 +13,7 @@
 //               pairs (also pairs with near exponents). Then it compares each COP2 macro
 //               instruction (ADD, MADD, OPMSUB and the others) with the scalar
 //               reference of arith() on random registers, with the MAC and status flags.
+//               Then groups of instructions with the forms without the FPCR switch (_rz).
 //               Also the vector MAC flags (mac_value) against mac_value_generic.
 //               Output: one line for each part, PASS or FAIL, exit code 1 on a FAIL.
 //               Build and run: ninja ps2vumacrotest && build/<dir>/ps2vumacrotest
@@ -190,6 +191,70 @@ void instructions(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
     }
     report("macro instructions against the scalar reference", checked, bad);
 }
+
+// One macro instruction: G false calls the normal form, G true the form without the FPCR switch (suffix _rz).
+template <bool G>
+void one(Vu0Regs &v, int op, unsigned dest, unsigned fd, unsigned fs, unsigned ft, std::uint32_t t) {
+#define PS2_T_OP(name, ...) \
+    if constexpr (G) vu::name##_rz(v, __VA_ARGS__); \
+    else vu::name(v, __VA_ARGS__);
+    switch (op) {
+    case 0: PS2_T_OP(add, dest, fd, fs, ft) break;
+    case 1: PS2_T_OP(addbc, dest, fd, fs, t) break;
+    case 2: PS2_T_OP(sub, dest, fd, fs, ft) break;
+    case 3: PS2_T_OP(subbc, dest, fd, fs, t) break;
+    case 4: PS2_T_OP(mul, dest, fd, fs, ft) break;
+    case 5: PS2_T_OP(mulbc, dest, fd, fs, t) break;
+    case 6: PS2_T_OP(madd, dest, fd, fs, ft) break;
+    case 7: PS2_T_OP(maddbc, dest, fd, fs, t) break;
+    case 8: PS2_T_OP(msub, dest, fd, fs, ft) break;
+    case 9: PS2_T_OP(msubbc, dest, fd, fs, t) break;
+    case 10: PS2_T_OP(adda, dest, fs, ft) break;
+    case 11: PS2_T_OP(addabc, dest, fs, t) break;
+    case 12: PS2_T_OP(suba, dest, fs, ft) break;
+    case 13: PS2_T_OP(subabc, dest, fs, t) break;
+    case 14: PS2_T_OP(mula, dest, fs, ft) break;
+    case 15: PS2_T_OP(mulabc, dest, fs, t) break;
+    case 16: PS2_T_OP(madda, dest, fs, ft) break;
+    case 17: PS2_T_OP(maddabc, dest, fs, t) break;
+    case 18: PS2_T_OP(msuba, dest, fs, ft) break;
+    case 19: PS2_T_OP(msubabc, dest, fs, t) break;
+    case 20: PS2_T_OP(opmula, fs, ft) break;
+    default: PS2_T_OP(opmsub, fd, fs, ft) break;
+    }
+#undef PS2_T_OP
+}
+
+// Groups of the generated code (recomp/codegen.cpp): a sequence of instructions between vu::fpcr_on and vu::fpcr_off
+// with the _rz forms must give the same registers as the normal forms. fpcr_off must set the FPCR to its old value.
+void groups(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
+    std::uint64_t checked = 0, bad = 0, fpcr_bad = 0;
+    for (std::uint64_t n = 0; n < count; ++n) {
+        Vu0Regs v{};
+        random_regs(v, sp);
+        Vu0Regs w = v;
+        struct Step { int op; unsigned dest, fd, fs, ft, lane; };
+        Step steps[6];
+        const unsigned len = 2u + rnd() % 5u;
+        for (unsigned k = 0; k < len; ++k)
+            steps[k] = {static_cast<int>(rnd() % 22u), rnd() & 15u, rnd() & 31u, rnd() & 31u, rnd() & 31u, rnd() & 3u};
+        for (unsigned k = 0; k < len; ++k) {
+            const Step &x = steps[k];
+            one<false>(v, x.op, x.dest, x.fd, x.fs, x.ft, v.vf[x.ft].w[x.lane]);
+        }
+        const std::uint64_t before = vu::fpcr_on();
+        for (unsigned k = 0; k < len; ++k) {
+            const Step &x = steps[k];
+            one<true>(w, x.op, x.dest, x.fd, x.fs, x.ft, w.vf[x.ft].w[x.lane]);
+        }
+        vu::fpcr_off(before);
+        if (vu::fpcr_on() != before) ++fpcr_bad;
+        vu::fpcr_off(before);
+        ++checked;
+        if (!same(v, w) && bad++ < 10) std::printf("  group %llu: different\n", static_cast<unsigned long long>(n));
+    }
+    report("groups of macro instructions without the FPCR switch", checked, bad + fpcr_bad);
+}
 #endif
 
 void mac_flags(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
@@ -259,6 +324,7 @@ int main(int argc, char **argv) {
         report("random pairs (add, sub, mul)", p.checked, p.bad);
     }
     instructions(randoms / 8, sp);
+    groups(randoms / 32, sp);
 #else
     std::printf("NOT RUN four-lane arithmetic: this build has no PS2_VU_MACRO_SIMD (AVX2 or AArch64)\n");
 #endif

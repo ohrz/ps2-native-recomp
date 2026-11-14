@@ -66,6 +66,60 @@ void write_if_changed(const fs::path &path, const std::string &text) {
     std::ofstream(path, std::ios::binary) << text;
 }
 
+// Groups of VU0 macro instructions. Each add and mul of a macro instruction sets the FPCR to the mode of the console and
+// back (runtime/include/ps2/vu.hpp). Two MSR instructions take about 60 % of the time of an instruction on the A53. This
+// pass finds lines with two or more macro instructions and only integer lines between them. The group sets the mode one
+// time (vu::fpcr_on, vu::fpcr_off) and calls the operations without the switch (suffix _rz). The memory lines change to
+// ld128_rz and st128_rz, which give the old FPCR to the slow path. A label, a branch or a call ends a group.
+std::string group_macro_ops(const std::string &text) {
+    static const std::regex op(R"(^    vu::(add|addbc|sub|subbc|mul|mulbc|madd|maddbc|msub|msubbc|adda|addabc|suba|subabc|mula|mulabc|madda|maddabc|msuba|msubabc|opmula|opmsub)\(c\.vu0, (.*)$)");
+    static const std::regex mem(R"(^    (ld128|st128)\((.*)$)");
+    static const std::regex plain(
+        R"(^    (c\.vu0\.vf\[\d+\] = c\.r\[\d+\];|c\.r\[\d+\] = c\.vu0\.vf\[\d+\];|vu::move\(c\.vu0, \d+u, \d+u, \d+u\);|)"
+        R"(c\.r\[\d+\]\.s?d\[0\] = [^;(]*;|c\.r\[\d+\]\.sd\[0\] = static_cast<std::int\d+_t>\(0x[0-9A-F]+u\);|set32\(c\.r\[\d+\], [^;(]*\);)$)");
+    std::vector<std::string> lines;
+    for (std::size_t a = 0; a < text.size();) {
+        std::size_t b = text.find('\n', a);
+        if (b == std::string::npos) b = text.size();
+        lines.push_back(text.substr(a, b - a));
+        a = b + 1;
+    }
+    enum Kind { Other, Op, Mem, Plain };
+    std::vector<Kind> kind(lines.size(), Other);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (std::regex_match(lines[i], op)) kind[i] = Op;
+        else if (std::regex_match(lines[i], mem)) kind[i] = Mem;
+        else if (std::regex_match(lines[i], plain)) kind[i] = Plain;
+    }
+    std::string out;
+    std::smatch m;
+    for (std::size_t i = 0; i < lines.size();) {
+        if (kind[i] != Op) {
+            out += lines[i] + '\n';
+            ++i;
+            continue;
+        }
+        std::size_t last = i, ops = 0;
+        for (std::size_t j = i; j < lines.size() && kind[j] != Other; ++j)
+            if (kind[j] == Op) last = j, ++ops;
+        if (ops < 2) {
+            out += lines[i] + '\n';
+            ++i;
+            continue;
+        }
+        out += "    { const std::uint64_t fpcr_old = vu::fpcr_on();\n";
+        for (std::size_t j = i; j <= last; ++j) {
+            if (kind[j] == Op && std::regex_match(lines[j], m, op)) out += std::format("    vu::{}_rz(c.vu0, {}\n", m[1].str(), m[2].str());
+            else if (kind[j] == Mem && std::regex_match(lines[j], m, mem)) out += std::format("    vu::{}_rz(fpcr_old, {}\n", m[1].str(), m[2].str());
+            else out += lines[j] + '\n';
+        }
+        out += "    vu::fpcr_off(fpcr_old); }\n";
+        i = last + 1;
+    }
+    if (!text.empty() && text.back() != '\n') out.pop_back();
+    return out;
+}
+
 struct UnitRow {
     std::uint32_t base;
     std::uint32_t size;
@@ -275,7 +329,7 @@ private:
         }
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
-        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), out_.str());
+        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), group_macro_ops(out_.str()));
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the

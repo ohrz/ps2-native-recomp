@@ -2,6 +2,7 @@
 
 #include "cpu.hpp"
 #include "fpu.hpp"
+#include "memory.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -214,10 +215,18 @@ PS2_VU_SIMD_INLINE std::uint64_t fpcr_rz() {
     asm volatile("mrs %0, fpcr" : "=r"(old));
     return old;
 }
+// S false: the caller has set the mode before (fpcr_on, fpcr_off). The empty asm keeps the sum and the product apart
+// (no fused multiply-add).
+template <bool S = true>
 PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
     const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
     if (__builtin_expect(any_lane((ea >= 254u) | (eb >= 254u)), 0)) return add4_exact(a, b);
     cut(a, b);
+    if constexpr (!S) {
+        f4 r = (f4)a + (f4)b;
+        asm volatile("" : "+w"(r));
+        return (u4)r;
+    }
     const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
     f4 fa = (f4)a, fb = (f4)b;
     asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
@@ -225,9 +234,15 @@ PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
     asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
     return (u4)r;
 }
+template <bool S = true>
 PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
     const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
     if (__builtin_expect(any_lane((ea == 255u) | (eb == 255u) | (ea + eb >= 381u)), 0)) return mul4_exact(a, b);
+    if constexpr (!S) {
+        f4 r = (f4)a * (f4)b;
+        asm volatile("" : "+w"(r));
+        return (u4)r;
+    }
     const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
     f4 fa = (f4)a, fb = (f4)b;
     asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
@@ -236,11 +251,14 @@ PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
     return (u4)r;
 }
 #else
+template <bool S = true>
 PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) { return add4_exact(a, b); }
+template <bool S = true>
 PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) { return mul4_exact(a, b); }
 #endif
 
-PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4(a, b ^ 0x80000000u); }
+template <bool S = true>
+PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4<S>(a, b ^ 0x80000000u); }
 
 #undef PS2_VU_SIMD_INLINE
 
@@ -282,23 +300,33 @@ inline simd::u4 vf4(const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); 
 // One copy of each instruction for the whole program: the generated units call them at about 16000 places.
 #define PS2_VU_MACRO_OP inline __attribute__((noinline))
 
-PS2_VU_MACRO_OP void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::add4(vf4(v, fs), vf4(v, ft))); }
-PS2_VU_MACRO_OP void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::add4(vf4(v, fs), simd::splat(t))); }
-PS2_VU_MACRO_OP void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::sub4(vf4(v, fs), vf4(v, ft))); }
-PS2_VU_MACRO_OP void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::sub4(vf4(v, fs), simd::splat(t))); }
-PS2_VU_MACRO_OP void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::mul4(vf4(v, fs), vf4(v, ft))); }
-PS2_VU_MACRO_OP void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::mul4(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::add4<S>(vf4(v, fs), vf4(v, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::add4<S>(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::sub4<S>(vf4(v, fs), vf4(v, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::sub4<S>(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::mul4<S>(vf4(v, fs), vf4(v, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::mul4<S>(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
 PS2_VU_MACRO_OP void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
-    arith4(v, dest, fd, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+    arith4(v, dest, fd, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
+template <bool S = true>
 PS2_VU_MACRO_OP void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
-    arith4(v, dest, fd, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+    arith4(v, dest, fd, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
+template <bool S = true>
 PS2_VU_MACRO_OP void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
-    arith4(v, dest, fd, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+    arith4(v, dest, fd, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
+template <bool S = true>
 PS2_VU_MACRO_OP void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
-    arith4(v, dest, fd, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+    arith4(v, dest, fd, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
 inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
@@ -313,32 +341,45 @@ inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uin
     apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
 }
 
-PS2_VU_MACRO_OP void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::add4(vf4(v, fs), vf4(v, ft))); }
-PS2_VU_MACRO_OP void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::add4(vf4(v, fs), simd::splat(t))); }
-PS2_VU_MACRO_OP void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::sub4(vf4(v, fs), vf4(v, ft))); }
-PS2_VU_MACRO_OP void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::sub4(vf4(v, fs), simd::splat(t))); }
-PS2_VU_MACRO_OP void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::mul4(vf4(v, fs), vf4(v, ft))); }
-PS2_VU_MACRO_OP void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::mul4(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::add4<S>(vf4(v, fs), vf4(v, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::add4<S>(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::sub4<S>(vf4(v, fs), vf4(v, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::sub4<S>(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::mul4<S>(vf4(v, fs), vf4(v, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::mul4<S>(vf4(v, fs), simd::splat(t))); }
+template <bool S = true>
 PS2_VU_MACRO_OP void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
-    arith4_acc(v, dest, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+    arith4_acc(v, dest, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
+template <bool S = true>
 PS2_VU_MACRO_OP void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
-    arith4_acc(v, dest, simd::add4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+    arith4_acc(v, dest, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
+template <bool S = true>
 PS2_VU_MACRO_OP void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
-    arith4_acc(v, dest, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), vf4(v, ft))));
+    arith4_acc(v, dest, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
+template <bool S = true>
 PS2_VU_MACRO_OP void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
-    arith4_acc(v, dest, simd::sub4(simd::load(v.acc), simd::mul4(vf4(v, fs), simd::splat(t))));
+    arith4_acc(v, dest, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
 
 // ACC.xyz = fs.yzx * ft.zxy, ACC.w stays. OPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy, fd.w stays.
+template <bool S = true>
 inline simd::u4 outer4(const Vu0Regs &v, unsigned fs, unsigned ft) {
     const simd::u4 s = vf4(v, fs), t = vf4(v, ft);
-    return simd::mul4(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3));
+    return simd::mul4<S>(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3));
 }
-PS2_VU_MACRO_OP void opmula(Vu0Regs &v, unsigned fs, unsigned ft) { arith4_acc(v, 14u, outer4(v, fs, ft)); }
-PS2_VU_MACRO_OP void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { arith4(v, 14u, fd, simd::sub4(simd::load(v.acc), outer4(v, fs, ft))); }
+template <bool S = true>
+PS2_VU_MACRO_OP void opmula(Vu0Regs &v, unsigned fs, unsigned ft) { arith4_acc(v, 14u, outer4<S>(v, fs, ft)); }
+template <bool S = true>
+PS2_VU_MACRO_OP void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { arith4(v, 14u, fd, simd::sub4<S>(simd::load(v.acc), outer4<S>(v, fs, ft))); }
 #else
 inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
@@ -432,6 +473,89 @@ inline void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
     if (fd) v.vf[fd] = r;
 }
 
+#endif
+
+// Groups of macro instructions (recomp/codegen.cpp): fpcr_on sets the mode of add4 and mul4 one time for the group, the
+// operations with the suffix _rz do not change the FPCR, and fpcr_off sets the old FPCR again. The code of a group has
+// no other float operation: only these operations, integer operations and ld128_rz, st128_rz. These give the old FPCR
+// to the slow memory path, because a handler can use float operations.
+#if defined(PS2_VU_MACRO_SIMD) && defined(__aarch64__)
+inline std::uint64_t fpcr_on() {
+    std::uint64_t old;
+    asm volatile("mrs %0, fpcr" : "=r"(old));
+    asm volatile("msr fpcr, %0" ::"r"(old | (1u << 24) | (3u << 22)) : "memory");
+    return old;
+}
+inline void fpcr_off(std::uint64_t old) { asm volatile("msr fpcr, %0" ::"r"(old) : "memory"); }
+#else
+inline std::uint64_t fpcr_on() { return 0; }
+inline void fpcr_off(std::uint64_t) {}
+#endif
+inline void ld128_rz(std::uint64_t old, std::uint32_t a, Reg128 &out) {
+    if (auto *p = fast<std::uint8_t>(a)) [[likely]] {
+        std::memcpy(&out, p, 16);
+        return;
+    }
+    fpcr_off(old);
+    slow_ld128(a, out);
+    fpcr_on();
+}
+inline void st128_rz(std::uint64_t old, std::uint32_t a, const Reg128 &v) {
+    if (!g_watch_on) [[likely]]
+        if (auto *p = fast<std::uint8_t>(a)) [[likely]] {
+            std::memcpy(p, &v, 16);
+            return;
+        }
+    fpcr_off(old);
+    st128(a, v);
+    fpcr_on();
+}
+#if defined(PS2_VU_MACRO_SIMD)
+inline constexpr auto &add_rz = add<false>;
+inline constexpr auto &addbc_rz = addbc<false>;
+inline constexpr auto &sub_rz = sub<false>;
+inline constexpr auto &subbc_rz = subbc<false>;
+inline constexpr auto &mul_rz = mul<false>;
+inline constexpr auto &mulbc_rz = mulbc<false>;
+inline constexpr auto &madd_rz = madd<false>;
+inline constexpr auto &maddbc_rz = maddbc<false>;
+inline constexpr auto &msub_rz = msub<false>;
+inline constexpr auto &msubbc_rz = msubbc<false>;
+inline constexpr auto &adda_rz = adda<false>;
+inline constexpr auto &addabc_rz = addabc<false>;
+inline constexpr auto &suba_rz = suba<false>;
+inline constexpr auto &subabc_rz = subabc<false>;
+inline constexpr auto &mula_rz = mula<false>;
+inline constexpr auto &mulabc_rz = mulabc<false>;
+inline constexpr auto &madda_rz = madda<false>;
+inline constexpr auto &maddabc_rz = maddabc<false>;
+inline constexpr auto &msuba_rz = msuba<false>;
+inline constexpr auto &msubabc_rz = msubabc<false>;
+inline constexpr auto &opmula_rz = opmula<false>;
+inline constexpr auto &opmsub_rz = opmsub<false>;
+#else
+inline constexpr auto &add_rz = add;
+inline constexpr auto &addbc_rz = addbc;
+inline constexpr auto &sub_rz = sub;
+inline constexpr auto &subbc_rz = subbc;
+inline constexpr auto &mul_rz = mul;
+inline constexpr auto &mulbc_rz = mulbc;
+inline constexpr auto &madd_rz = madd;
+inline constexpr auto &maddbc_rz = maddbc;
+inline constexpr auto &msub_rz = msub;
+inline constexpr auto &msubbc_rz = msubbc;
+inline constexpr auto &adda_rz = adda;
+inline constexpr auto &addabc_rz = addabc;
+inline constexpr auto &suba_rz = suba;
+inline constexpr auto &subabc_rz = subabc;
+inline constexpr auto &mula_rz = mula;
+inline constexpr auto &mulabc_rz = mulabc;
+inline constexpr auto &madda_rz = madda;
+inline constexpr auto &maddabc_rz = maddabc;
+inline constexpr auto &msuba_rz = msuba;
+inline constexpr auto &msubabc_rz = msubabc;
+inline constexpr auto &opmula_rz = opmula;
+inline constexpr auto &opmsub_rz = opmsub;
 #endif
 
 inline void abs(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
