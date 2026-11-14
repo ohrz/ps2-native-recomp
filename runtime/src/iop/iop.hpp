@@ -51,6 +51,9 @@ inline std::string ram_string(std::uint32_t a, std::size_t limit = 256) {
     return s;
 }
 
+// PS2_WATCH_IOP range (hw.cpp). 0: no watch. The interpreter stores into RAM directly only when no watch is on.
+extern std::uint32_t g_watch_lo, g_watch_hi;
+
 std::uint8_t read8(std::uint32_t a);
 std::uint16_t read16(std::uint32_t a);
 std::uint32_t read32(std::uint32_t a);

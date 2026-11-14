@@ -45,6 +45,33 @@ void probe(const Cpu &c, std::uint32_t pc) {
     }
 }
 
+// Loads and stores of the interpreter. RAM (and its mirrors below 8 MiB) is accessed here. Other addresses go to read32 and
+// the other functions of hw.cpp and set slow: a hardware access can wake a thread, then execute checks switch_pending.
+template <typename T> inline T load(std::uint32_t a, bool &slow) {
+    const std::uint32_t p = phys(a);
+    if (p < 0x00800000u) [[likely]] {
+        T v;
+        std::memcpy(&v, g_ram + (p & (kRamSize - 1)), sizeof(T));
+        return v;
+    }
+    slow = true;
+    if constexpr (sizeof(T) == 1) return read8(a);
+    else if constexpr (sizeof(T) == 2) return read16(a);
+    else return read32(a);
+}
+
+template <typename T> inline void store(std::uint32_t a, T v, bool &slow) {
+    const std::uint32_t p = phys(a);
+    if (p < 0x00800000u && !g_watch_hi) [[likely]] {
+        std::memcpy(g_ram + (p & (kRamSize - 1)), &v, sizeof(T));
+        return;
+    }
+    slow = true;
+    if constexpr (sizeof(T) == 1) write8(a, v);
+    else if constexpr (sizeof(T) == 2) write16(a, v);
+    else write32(a, v);
+}
+
 void bad(Cpu &c, std::uint32_t pc, std::uint32_t w) {
     std::fprintf(stderr, "[iop] unknown instruction %08X at 0x%08X (ra 0x%08X)\n", w, pc, c.r[31]);
     kernel::fault("unknown instruction");
@@ -58,8 +85,17 @@ std::uint32_t fetch(std::uint32_t pc) {
     return kernel::fetch_special(pc);
 }
 
-void execute(Cpu &c, std::int64_t &budget) {
-    static const bool probing = load_probes();
+// The thread switch state (kernel::switch_pending) changes only in a syscall, an HLE call, a COP0 write or an access to
+// hardware. Thus execute checks it only after these instructions. The budget stays in a register (K180).
+void execute(Cpu &c, std::int64_t &budget_ref) {
+    static const bool probing_once = load_probes();
+    const bool probing = probing_once;
+    std::int64_t budget = budget_ref;
+    struct WriteBack {
+        std::int64_t &to, &from;
+        ~WriteBack() { to = from; }
+    } write_back{budget_ref, budget};
+    bool slow = false;
     while (budget-- > 0) {
         const std::uint32_t pc = c.pc;
         if (probing) {
@@ -84,6 +120,7 @@ void execute(Cpu &c, std::int64_t &budget) {
             case 0x09: { const std::uint32_t t = r[rs]; r[rd] = pc + 8; c.npc = t; break; }
             case 0x0C:
                 kernel::syscall(c, pc);
+                slow = true;
                 break;
             case 0x0D:
                 std::fprintf(stderr, "[iop] break at 0x%08X\n", pc);
@@ -148,6 +185,7 @@ void execute(Cpu &c, std::int64_t &budget) {
         case 0x0E: r[rt] = r[rs] ^ (w & 0xFFFFu); break;
         case 0x0F: r[rt] = w << 16; break;
         case 0x10:
+            slow = true;
             if (rs == 0) r[rt] = rd == 12 ? c.status : rd == 13 ? c.cause : rd == 14 ? c.epc : rd == 15 ? 0x1Fu : 0u;
             else if (rs == 4) {
                 if (rd == 12) kernel::set_status(c, r[rt]);
@@ -157,36 +195,36 @@ void execute(Cpu &c, std::int64_t &budget) {
                 c.status = (c.status & ~0xFu) | ((c.status >> 2) & 0xFu);
             }
             break;
-        case 0x20: r[rt] = static_cast<std::uint32_t>(static_cast<std::int8_t>(read8(r[rs] + static_cast<std::uint32_t>(simm(w))))); break;
-        case 0x21: r[rt] = static_cast<std::uint32_t>(static_cast<std::int16_t>(read16(r[rs] + static_cast<std::uint32_t>(simm(w))))); break;
+        case 0x20: r[rt] = static_cast<std::uint32_t>(static_cast<std::int8_t>(load<std::uint8_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), slow))); break;
+        case 0x21: r[rt] = static_cast<std::uint32_t>(static_cast<std::int16_t>(load<std::uint16_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), slow))); break;
         case 0x22: {
             const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (3u - (a & 3u)) * 8u;
-            const std::uint32_t mem = read32(a & ~3u);
+            const std::uint32_t mem = load<std::uint32_t>(a & ~3u, slow);
             r[rt] = (mem << shift) | (shift ? (r[rt] & ((1u << shift) - 1u)) : 0u);
             break;
         }
-        case 0x23: r[rt] = read32(r[rs] + static_cast<std::uint32_t>(simm(w))); break;
-        case 0x24: r[rt] = read8(r[rs] + static_cast<std::uint32_t>(simm(w))); break;
-        case 0x25: r[rt] = read16(r[rs] + static_cast<std::uint32_t>(simm(w))); break;
+        case 0x23: r[rt] = load<std::uint32_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), slow); break;
+        case 0x24: r[rt] = load<std::uint8_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), slow); break;
+        case 0x25: r[rt] = load<std::uint16_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), slow); break;
         case 0x26: {
             const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (a & 3u) * 8u;
-            const std::uint32_t mem = read32(a & ~3u);
+            const std::uint32_t mem = load<std::uint32_t>(a & ~3u, slow);
             r[rt] = (mem >> shift) | (shift ? (r[rt] & ~(0xFFFFFFFFu >> shift)) : 0u);
             break;
         }
-        case 0x28: write8(r[rs] + static_cast<std::uint32_t>(simm(w)), static_cast<std::uint8_t>(r[rt])); break;
-        case 0x29: write16(r[rs] + static_cast<std::uint32_t>(simm(w)), static_cast<std::uint16_t>(r[rt])); break;
+        case 0x28: store<std::uint8_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), static_cast<std::uint8_t>(r[rt]), slow); break;
+        case 0x29: store<std::uint16_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), static_cast<std::uint16_t>(r[rt]), slow); break;
         case 0x2A: {
             const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (3u - (a & 3u)) * 8u;
-            const std::uint32_t mem = read32(a & ~3u);
-            write32(a & ~3u, (r[rt] >> shift) | (shift ? (mem & ~(0xFFFFFFFFu >> shift)) : 0u));
+            const std::uint32_t mem = load<std::uint32_t>(a & ~3u, slow);
+            store<std::uint32_t>(a & ~3u, (r[rt] >> shift) | (shift ? (mem & ~(0xFFFFFFFFu >> shift)) : 0u), slow);
             break;
         }
-        case 0x2B: write32(r[rs] + static_cast<std::uint32_t>(simm(w)), r[rt]); break;
+        case 0x2B: store<std::uint32_t>(r[rs] + static_cast<std::uint32_t>(simm(w)), r[rt], slow); break;
         case 0x2E: {
             const std::uint32_t a = r[rs] + static_cast<std::uint32_t>(simm(w)), shift = (a & 3u) * 8u;
-            const std::uint32_t mem = read32(a & ~3u);
-            write32(a & ~3u, (r[rt] << shift) | (shift ? (mem & ((1u << shift) - 1u)) : 0u));
+            const std::uint32_t mem = load<std::uint32_t>(a & ~3u, slow);
+            store<std::uint32_t>(a & ~3u, (r[rt] << shift) | (shift ? (mem & ((1u << shift) - 1u)) : 0u), slow);
             break;
         }
         case 0x2F: break;
@@ -203,7 +241,10 @@ void execute(Cpu &c, std::int64_t &budget) {
             return;
         }
         r[0] = 0;
-        if (kernel::switch_pending()) return;
+        if (slow) [[unlikely]] {
+            slow = false;
+            if (kernel::switch_pending()) return;
+        }
     }
 }
 
