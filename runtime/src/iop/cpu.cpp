@@ -86,25 +86,31 @@ std::uint32_t fetch(std::uint32_t pc) {
 }
 
 // The thread switch state (kernel::switch_pending) changes only in a syscall, an HLE call, a COP0 write or an access to
-// hardware. Thus execute checks it only after these instructions. The budget stays in a register (K180).
-void execute(Cpu &c, std::int64_t &budget_ref) {
-    static const bool probing_once = load_probes();
-    const bool probing = probing_once;
+// hardware. Thus run checks it only after these instructions. The budget, pc and npc stay in registers: c.pc and c.npc
+// are written before a call that can read or change them and at the return (K180).
+template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
     std::int64_t budget = budget_ref;
+    std::uint32_t cur = c.pc, nxt = c.npc;
     struct WriteBack {
+        Cpu &c;
         std::int64_t &to, &from;
-        ~WriteBack() { to = from; }
-    } write_back{budget_ref, budget};
+        std::uint32_t &cur, &nxt;
+        ~WriteBack() {
+            to = from;
+            c.pc = cur;
+            c.npc = nxt;
+        }
+    } write_back{c, budget_ref, budget, cur, nxt};
     bool slow = false;
     while (budget-- > 0) {
-        const std::uint32_t pc = c.pc;
-        if (probing) {
+        const std::uint32_t pc = cur;
+        if constexpr (Probing) {
             const std::uint32_t a = pc & (kRamSize - 1);
             if (g_probes[a >> 5] & (1u << ((a >> 2) & 7u))) probe(c, pc);
         }
         const std::uint32_t w = fetch(pc);
-        c.pc = c.npc;
-        c.npc += 4;
+        cur = nxt;
+        nxt += 4;
         const std::uint32_t rs = (w >> 21) & 31u, rt = (w >> 16) & 31u, rd = (w >> 11) & 31u, sa = (w >> 6) & 31u;
         std::uint32_t *r = c.r;
         switch (w >> 26) {
@@ -116,10 +122,14 @@ void execute(Cpu &c, std::int64_t &budget_ref) {
             case 0x04: r[rd] = r[rt] << (r[rs] & 31u); break;
             case 0x06: r[rd] = r[rt] >> (r[rs] & 31u); break;
             case 0x07: r[rd] = static_cast<std::uint32_t>(static_cast<std::int32_t>(r[rt]) >> (r[rs] & 31u)); break;
-            case 0x08: c.npc = r[rs]; break;
-            case 0x09: { const std::uint32_t t = r[rs]; r[rd] = pc + 8; c.npc = t; break; }
+            case 0x08: nxt = r[rs]; break;
+            case 0x09: { const std::uint32_t t = r[rs]; r[rd] = pc + 8; nxt = t; break; }
             case 0x0C:
+                c.pc = cur;
+                c.npc = nxt;
                 kernel::syscall(c, pc);
+                cur = c.pc;
+                nxt = c.npc;
                 slow = true;
                 break;
             case 0x0D:
@@ -168,15 +178,15 @@ void execute(Cpu &c, std::int64_t &budget_ref) {
             const bool link = (rt & 0x1Eu) == 0x10u;
             const bool taken = (rt & 1u) ? static_cast<std::int32_t>(r[rs]) >= 0 : static_cast<std::int32_t>(r[rs]) < 0;
             if (link) r[31] = pc + 8;
-            if (taken) c.npc = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2);
+            if (taken) nxt = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2);
             break;
         }
-        case 0x02: c.npc = (pc & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
-        case 0x03: r[31] = pc + 8; c.npc = (pc & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
-        case 0x04: if (r[rs] == r[rt]) c.npc = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
-        case 0x05: if (r[rs] != r[rt]) c.npc = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
-        case 0x06: if (static_cast<std::int32_t>(r[rs]) <= 0) c.npc = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
-        case 0x07: if (static_cast<std::int32_t>(r[rs]) > 0) c.npc = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
+        case 0x02: nxt = (pc & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
+        case 0x03: r[31] = pc + 8; nxt = (pc & 0xF0000000u) | ((w & 0x03FFFFFFu) << 2); break;
+        case 0x04: if (r[rs] == r[rt]) nxt = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
+        case 0x05: if (r[rs] != r[rt]) nxt = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
+        case 0x06: if (static_cast<std::int32_t>(r[rs]) <= 0) nxt = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
+        case 0x07: if (static_cast<std::int32_t>(r[rs]) > 0) nxt = pc + 4 + (static_cast<std::uint32_t>(simm(w)) << 2); break;
         case 0x08: case 0x09: r[rt] = r[rs] + static_cast<std::uint32_t>(simm(w)); break;
         case 0x0A: r[rt] = static_cast<std::int32_t>(r[rs]) < simm(w); break;
         case 0x0B: r[rt] = r[rs] < static_cast<std::uint32_t>(simm(w)); break;
@@ -233,6 +243,8 @@ void execute(Cpu &c, std::int64_t &budget_ref) {
             c.npc = c.pc + 4;
             r[0] = 0;
             call_hle(c, w & 0x03FFFFFFu);
+            cur = c.pc;
+            nxt = c.npc;
             r[0] = 0;
             if (kernel::switch_pending()) return;
             continue;
@@ -246,6 +258,12 @@ void execute(Cpu &c, std::int64_t &budget_ref) {
             if (kernel::switch_pending()) return;
         }
     }
+}
+
+void execute(Cpu &c, std::int64_t &budget) {
+    static const bool probing = load_probes();
+    if (probing) run<true>(c, budget);
+    else run<false>(c, budget);
 }
 
 }
