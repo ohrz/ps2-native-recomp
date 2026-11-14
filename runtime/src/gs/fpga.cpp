@@ -45,6 +45,9 @@
 //               PS2_GS_FPGA_PACE=none|vsync|timer  wait at each vsync (default none). The live
 //                                           display paces with the flip wait, PACE has no effect
 //               PS2_GS_FPGA_COMPARE=N       fpga-mirror: compare the GS memory every N frames
+//               PS2_GS_FPGA_ASYNC=1         the vsync does not wait for the GS (fpga-recomp K173). A LABEL write
+//                                           with a fence number goes into the stream. The present thread
+//                                           starts the display frame when SIGLBLID shows the number
 //               PS2_GS_FPGA_CLEAR=0         no clear of the GS memory at the open and at a GS reset
 //                                           (MEM_CTRL CLEAR if the bitstream has it, else zero IMAGE data)
 //               PS2_GS_FPGA_MODEL=<file>    no device: a model of the register block. The model
@@ -292,9 +295,16 @@ private:
     void pace(const Vsync &v);
     void compare(std::uint64_t frame);
     void show_loop();
+    // vsync: the display frame (frame wait, flip, display registers, start). drain_first: wait for GIF idle first.
+    void present(const Vsync &v, bool drain_first, std::chrono::steady_clock::time_point *tp);
+    // PS2_GS_FPGA_ASYNC=1 (K173)
+    void vsync_async(const Vsync &v);
+    void present_loop();
+    void quiesce();
+    void stop_present();
 
     bool mirror_;
-    bool failed_ = false;
+    std::atomic<bool> failed_{false};  // the present thread (PS2_GS_FPGA_ASYNC) can also fail
     bool verbose_ = false;
     bool clear_ = true;
     double send_ms_ = 0;  // PS2_GS_FPGA_VERBOSE=1: time in the ring writes since the last vsync
@@ -332,6 +342,23 @@ private:
     bool vs_valid_ = false;
     // mirror compare
     std::uint64_t compare_every_ = 0;
+    // PS2_GS_FPGA_ASYNC=1: present thread (K173)
+    struct Job {
+        Vsync v;
+        std::uint32_t seq;
+    };
+    static constexpr std::uint32_t kFenceTag = 0xA5000000u, kFenceMask = 0x00FFFFFFu;
+    static constexpr int kFenceTimeoutMs = 500;
+    static constexpr std::size_t kMaxJobs = 3;  // the emulation waits when the present thread has more jobs
+    bool async_ = false;
+    std::thread pres_;
+    std::mutex pres_mutex_;
+    std::condition_variable pres_cv_;
+    std::deque<Job> jobs_;
+    bool pres_busy_ = false, pres_stop_ = false;
+    std::uint32_t fence_seq_ = 0;
+    std::uint64_t n_presented_ = 0, n_skipped_ = 0, n_fence_timeouts_ = 0;
+    double fence_wait_ms_ = 0;
     // display thread
     std::thread show_;
     std::mutex show_mutex_;
@@ -358,6 +385,7 @@ private:
 };
 
 Fpga::~Fpga() {
+    stop_present();
     close_display();
     if (n_flip_errors_) std::fprintf(stderr, "[gs-fpga] %llu errors of the page flip\n", static_cast<unsigned long long>(n_flip_errors_));
     std::fprintf(stderr,
@@ -369,6 +397,10 @@ Fpga::~Fpga() {
                  static_cast<unsigned long long>(n_compare_), static_cast<unsigned long long>(n_compare_bad_));
     std::fprintf(stderr, "[gs-fpga] read-back of the GS memory: %llu complete syncs, %.1f MiB from the memory region\n", static_cast<unsigned long long>(n_syncs_),
                  static_cast<double>(n_read_bytes_) / 1048576.0);
+    if (async_)
+        std::fprintf(stderr, "[gs-fpga] PS2_GS_FPGA_ASYNC: %llu display frames, %llu skipped, %llu fence timeouts, fence wait %.1f ms\n",
+                     static_cast<unsigned long long>(n_presented_), static_cast<unsigned long long>(n_skipped_),
+                     static_cast<unsigned long long>(n_fence_timeouts_), fence_wait_ms_);
     if (vu1_) {
         std::uint32_t runs = 0, pairs = 0, unsup = 0;
         gsfpga_reg_read(&dev_, kOffVu1Runs, &runs);
@@ -386,8 +418,7 @@ Fpga::~Fpga() {
 // Fallback: the FPGA GS stops. When it drew, the CPU GS draws from here on (render side, the only reader of
 // g_backend_draws). gs::memory() gets the DDR content first, without a flush: lines in the cache of gs_mem are lost.
 void Fpga::fail(const char *what, int code) {
-    if (failed_) return;
-    failed_ = true;
+    if (failed_.exchange(true)) return;
     std::fprintf(stderr, "[gs-fpga] %s: %s. The FPGA GS stops%s\n", what, gsfpga_strerror(code), mirror_ ? "" : ", the CPU GS draws from here on");
     if (!mirror_ && g_backend_draws) {
         if (region_.virt) copy_from_ddr(ps2::gs::memory(), 0, kGsMem);
@@ -508,7 +539,9 @@ bool Fpga::open() {
         std::fprintf(stderr, "[gs-fpga] frame buffers %ux%u: %s, no display path\n", fb_w_, fb_h_, gsfpga_strerror(r));
     }
     if (model_) model_->armed = true;
-    else ps2::evdev::start_evdev_pad();  // the board has no window: keyboard and controller come from /dev/input
+    else ps2::evdev::start_evdev_pad();
+    async_ = !model_ && os::env("PS2_GS_FPGA_ASYNC") == "1";
+    if (async_) pres_ = std::thread([this] { present_loop(); });  // the board has no window: keyboard and controller come from /dev/input
     std::fprintf(stderr, "[gs-fpga] FPGA GS %s (%s), region 0x%llX, ring 1 MiB, frame buffers %ux%u, display %s\n", mirror_ ? "mirror" : "draws",
                  model_ ? "model" : "hardware", static_cast<unsigned long long>(base), fb_w_, fb_h_, model_ ? "none" : show_mode_.c_str());
     return true;
@@ -899,6 +932,7 @@ void Fpga::sync_memory(std::uint8_t *memory, std::uint32_t first, std::uint32_t 
 
 void Fpga::reset(Reset kind) {
     if (failed_) return;
+    if (kind != Reset::gif) quiesce();  // a GS reset changes the registers of the display
     apply_pending_upload();
     if (kind == Reset::gif) {
         if (owner()) {  // the GIF unpack of the FPGA is in the tag: reset it after the earlier data (GIF_CTRL UNPACK_RESET, K79)
@@ -939,6 +973,7 @@ void Fpga::reset(Reset kind) {
 // (it comes back with the next CLUT load) and an open GIF tag or vertex queue of the state.
 void Fpga::state_loaded() {
     if (failed_) return;
+    quiesce();
     for (Walk &w : walk_) w = Walk{};
     held_.clear();
     copy_pending_ = read_pending_ = false;
@@ -1018,6 +1053,10 @@ void Fpga::compare(std::uint64_t frame) {
 
 void Fpga::vsync(const Vsync &v) {
     if (failed_) return;
+    if (async_) {
+        vsync_async(v);
+        return;
+    }
     using clk = std::chrono::steady_clock;  // PS2_GS_FPGA_VERBOSE=1: the time of each step of the vsync
     clk::time_point tp[6];
     tp[0] = clk::now();
@@ -1025,6 +1064,137 @@ void Fpga::vsync(const Vsync &v) {
     if (!held_.empty()) std::fprintf(stderr, "[gs-fpga] vsync %llu: %zu chunks still wait for an open tag\n", static_cast<unsigned long long>(v.frame), held_.size());
     if (!live_) pace(v);  // live: the flip wait before START is the pace
     tp[1] = clk::now();
+    present(v, true, tp);
+    if (failed_) return;
+    if (verbose_) {
+        auto ms = [&](int a, int b) { return std::chrono::duration<double, std::milli>(tp[b] - tp[a]).count(); };
+        const double since = last_vsync_.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(tp[0] - last_vsync_).count() : 0.0;
+        std::fprintf(stderr, "[gs-fpga] vsync %llu: since the last vsync %.3f (ring writes %.3f), pace %.3f, frame wait %.3f, drain %.3f, registers %.3f, flip wait and start %.3f ms\n",
+                     static_cast<unsigned long long>(v.frame), since, send_ms_, ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5));
+        send_ms_ = 0;
+        last_vsync_ = tp[5];
+    }
+    if (compare_every_ && v.frame % compare_every_ == 0) compare(v.frame);
+}
+
+// PS2_GS_FPGA_ASYNC=1 (K173): a LABEL write (fence) goes into the stream, and the present thread gets the vsync. The
+// LABEL write of the stream (gs_events of fpga-recomp) changes LBLID only after gs_core has drawn all earlier data.
+// The fence has the tag kFenceTag in the bits 31..24. A LABEL write of the game has no tag: the present thread then
+// waits for the next fence or for the timeout.
+void Fpga::vsync_async(const Vsync &v) {
+    using clk = std::chrono::steady_clock;
+    const clk::time_point t0 = clk::now();
+    apply_pending_upload();
+    if (!held_.empty()) std::fprintf(stderr, "[gs-fpga] vsync %llu: %zu chunks still wait for an open tag\n", static_cast<unsigned long long>(v.frame), held_.size());
+    if (!live_) pace(v);  // live: the flip wait of the present thread paces through kMaxJobs
+    const clk::time_point t1 = clk::now();
+    const std::uint32_t seq = ++fence_seq_ & kFenceMask;
+    std::uint8_t q[2 * kQw];
+    put64(q, 1u | (1ull << 15) | (1ull << 60));  // NLOOP 1, EOP, PACKED, one register: A+D
+    put64(q + 8, 0xEu);
+    put64(q + 16, static_cast<std::uint64_t>(kFenceTag | seq) | (0xFFFFFFFFull << 32));  // LABEL: id, mask
+    put64(q + 24, 0x62u);
+    route(0, q, 2);  // path 0: the fence waits for the end of an open tag of each path
+    const clk::time_point t2 = clk::now();
+    {
+        std::unique_lock lock(pres_mutex_);
+        pres_cv_.wait(lock, [&] { return jobs_.size() < kMaxJobs || pres_stop_; });
+        jobs_.push_back(Job{v, seq});
+    }
+    pres_cv_.notify_all();
+    const clk::time_point t3 = clk::now();
+    if (verbose_) {
+        auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const double since = last_vsync_.time_since_epoch().count() ? ms(last_vsync_, t0) : 0.0;
+        std::fprintf(stderr, "[gs-fpga] vsync %llu: since the last vsync %.3f (ring writes %.3f), pace %.3f, frame wait %.3f, drain %.3f, registers %.3f, flip wait and start %.3f ms\n",
+                     static_cast<unsigned long long>(v.frame), since, send_ms_, ms(t0, t1), 0.0, ms(t1, t2), 0.0, ms(t2, t3));
+        send_ms_ = 0;
+        last_vsync_ = t3;
+    }
+    if (compare_every_ && v.frame % compare_every_ == 0) compare(v.frame);
+}
+
+// The present thread: wait for the fence of the oldest job. When the fences of newer jobs are also done, it takes the
+// newest of them (the older display frames are skipped).
+void Fpga::present_loop() {
+    using clk = std::chrono::steady_clock;
+    for (;;) {
+        std::uint32_t seq;
+        {
+            std::unique_lock lock(pres_mutex_);
+            pres_cv_.wait(lock, [&] { return !jobs_.empty() || pres_stop_; });
+            if (jobs_.empty()) return;  // stop
+            seq = jobs_.front().seq;
+            pres_busy_ = true;
+        }
+        const clk::time_point t0 = clk::now();
+        std::uint32_t done = 0;  // the last fence that the GS gave
+        bool ok = false;
+        while (!failed_) {
+            std::uint64_t sl = 0;
+            if (gsfpga_priv_read(&dev_, GSFPGA_PRIV_SIGLBLID, &sl) != GSFPGA_OK) break;
+            const std::uint32_t lbl = static_cast<std::uint32_t>(sl >> 32);
+            if ((lbl & ~kFenceMask) == kFenceTag) {
+                done = lbl & kFenceMask;
+                if (((done - seq) & kFenceMask) < (kFenceMask >> 1)) {  // done >= seq (modulo 2 ** 24)
+                    ok = true;
+                    break;
+                }
+            }
+            if (clk::now() - t0 > std::chrono::milliseconds(kFenceTimeoutMs)) {
+                ++n_fence_timeouts_;
+                done = seq;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        if (!ok && failed_) done = seq;
+        fence_wait_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        Job job;
+        {
+            std::lock_guard lock(pres_mutex_);
+            job = jobs_.front();
+            jobs_.pop_front();
+            while (!jobs_.empty() && ((done - jobs_.front().seq) & kFenceMask) < (kFenceMask >> 1)) {
+                job = jobs_.front();
+                jobs_.pop_front();
+                ++n_skipped_;
+            }
+        }
+        pres_cv_.notify_all();
+        if (!failed_) {
+            clk::time_point tp[6];
+            present(job.v, false, tp);
+            ++n_presented_;
+        }
+        {
+            std::lock_guard lock(pres_mutex_);
+            pres_busy_ = false;
+        }
+        pres_cv_.notify_all();
+    }
+}
+
+// Wait until the present thread has no job (before a GS reset or a saved state).
+void Fpga::quiesce() {
+    if (!async_) return;
+    std::unique_lock lock(pres_mutex_);
+    pres_cv_.wait(lock, [&] { return (jobs_.empty() && !pres_busy_) || pres_stop_; });
+}
+
+void Fpga::stop_present() {
+    if (!pres_.joinable()) return;
+    quiesce();
+    {
+        std::lock_guard lock(pres_mutex_);
+        pres_stop_ = true;
+    }
+    pres_cv_.notify_all();
+    pres_.join();
+}
+
+void Fpga::present(const Vsync &v, bool drain_first, std::chrono::steady_clock::time_point *tp) {
+    using clk = std::chrono::steady_clock;
     if (frame_started_) {  // the frame of the last vsync: give its buffer to the display thread
         frame_started_ = false;
         const int r = gsfpga_frame_wait(&dev_, kFrameUs);
@@ -1052,7 +1222,7 @@ void Fpga::vsync(const Vsync &v) {
         }
     }
     tp[2] = clk::now();
-    if (!drain()) return;  // the picture shows the GS memory after all earlier GIF data
+    if (drain_first && !drain()) return;  // the picture shows the GS memory after all earlier GIF data
     tp[3] = clk::now();
     const std::uint64_t p[6] = {v.regs.pmode, v.regs.smode2, v.regs.dispfb[0], v.regs.dispfb[1], v.regs.display[0], v.regs.display[1]};
     static const gsfpga_priv_reg_t ids[6] = {GSFPGA_PRIV_PMODE, GSFPGA_PRIV_SMODE2, GSFPGA_PRIV_DISPFB1, GSFPGA_PRIV_DISPFB2, GSFPGA_PRIV_DISPLAY1, GSFPGA_PRIV_DISPLAY2};
@@ -1093,15 +1263,6 @@ void Fpga::vsync(const Vsync &v) {
         frame_started_ = true;
     }
     tp[5] = clk::now();
-    if (verbose_) {
-        auto ms = [&](int a, int b) { return std::chrono::duration<double, std::milli>(tp[b] - tp[a]).count(); };
-        const double since = last_vsync_.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(tp[0] - last_vsync_).count() : 0.0;
-        std::fprintf(stderr, "[gs-fpga] vsync %llu: since the last vsync %.3f (ring writes %.3f), pace %.3f, frame wait %.3f, drain %.3f, registers %.3f, flip wait and start %.3f ms\n",
-                     static_cast<unsigned long long>(v.frame), since, send_ms_, ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5));
-        send_ms_ = 0;
-        last_vsync_ = tp[5];
-    }
-    if (compare_every_ && v.frame % compare_every_ == 0) compare(v.frame);
 }
 
 // Copy mode (fallback of the live mode): a thread copies the complete buffer from the reserved region into a dumb
