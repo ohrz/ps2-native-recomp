@@ -576,11 +576,65 @@ void decode(int unit, std::uint32_t cmd) {
     }
 }
 
+// The emulation thread only follows VIF1 (shadow, Ctx::dry): it needs only the state that the EE can see. The frequent commands
+// without the interrupt bit change one or two registers. This loop does them without the switch of execute() and gives the
+// same state, history and counts. In a GoW2 fight there are about 27600 VIF1 commands for each frame (KNOWLEDGE K157).
+std::size_t run_dry(const std::uint32_t *words, std::size_t count, std::uint64_t base, const Ctx &c) {
+    Unit &u = c.u;
+    History &h = g_hist[1];
+    std::size_t pos = 0;
+    while (pos < count && !u.stalled) {
+        const std::uint32_t cmd = words[pos];
+        const std::uint32_t op = cmd >> 24;  // with the interrupt bit (bit 7) a command takes the full path
+        std::uint32_t need = 0;
+        switch (op) {
+        case 0x00: break;
+        case 0x01: u.cycle = cmd & 0xFFFFu; break;
+        case 0x02: u.ofst = cmd & 0x3FFu; u.dbf = false; u.tops = u.base; break;
+        case 0x03: u.base = cmd & 0x3FFu; break;
+        case 0x04: u.itops = cmd & 0x3FFu; break;
+        case 0x05: u.mode = cmd & 3u; break;
+        case 0x14: case 0x15:  // MSCAL, MSCALF: run_vu() without the start
+            u.top = u.tops;
+            u.itop = u.itops;
+            u.dbf = !u.dbf;
+            u.tops = u.base + (u.dbf ? u.ofst : 0);
+            break;
+        default:
+            if ((op & 0xE0u) == 0x60u && u.mode < 2) {  // UNPACK: unpack() of a dry run only clears NUM
+                const std::uint32_t num = (cmd >> 16) & 0xFFu;
+                need = unpack_words(cmd, u, num ? num : 256u);
+                if (pos + 1 + need > count) {
+                    decode(1, cmd);
+                    return pos;
+                }
+                u.num = 0;
+                break;
+            }
+            need = data_words(cmd, u);
+            if (pos + 1 + need > count) {
+                decode(1, cmd);
+                return pos;
+            }
+            h.last[h.head++ & 7u] = {cmd, need, base + pos};
+            execute(1, cmd, words + pos + 1, c);
+            pos += 1 + need;
+            continue;
+        }
+        h.last[h.head++ & 7u] = {cmd, need, base + pos};
+        u.code = cmd;
+        ++g_commands[1][op];
+        pos += 1 + need;
+    }
+    return pos;
+}
+
 // `base` is the stream position of words[0], for the history.
 std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
     const bool vu_thread = on_vu_thread();
     const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
     const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
+    if (c.dry) return run_dry(words, count, base, c);
     Unit &u = c.u;
     History &h = g_hist[side ? 2 : unit];
     std::size_t pos = 0;
