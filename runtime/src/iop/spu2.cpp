@@ -9,6 +9,8 @@
 #include "ps2/state.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,6 +99,9 @@ std::uint64_t g_next_tick = 0;
 bool g_reverb_off = false;  // PS2_SPU2_REVERB=0 leaves the reverb out (to compare with the sound from before it existed)
 bool g_tick_pending = false;
 std::uint64_t g_first_tick = 0, g_last_tick = 0;
+// feed_input in a tick on the worker: the writes into the input area of the SPU2 RAM wait in this list. The worker does them
+// after its render, the place of feed_input in the serial tick.
+std::vector<std::pair<std::uint32_t, std::uint16_t>> *g_defer_ram = nullptr;
 
 // A 48000 Hz 16-bit stereo WAV file written while the sound is made, so a long run needs no memory for it. The header is
 // brought up to date about once a second, so a run that is killed still leaves a file that plays up to that point.
@@ -335,8 +340,13 @@ void feed_input(int core) {
             const unsigned slot = (k.input_read + k.input_count + i) % kInputFrames;
             k.input[slot][0] = l;
             k.input[slot][1] = r;
-            g_ram[kInputBase[core] + slot] = static_cast<std::uint16_t>(l);
-            g_ram[kInputBase[core] + 0x200 + slot] = static_cast<std::uint16_t>(r);
+            if (g_defer_ram) {
+                g_defer_ram->emplace_back(kInputBase[core] + slot, static_cast<std::uint16_t>(l));
+                g_defer_ram->emplace_back(kInputBase[core] + 0x200 + slot, static_cast<std::uint16_t>(r));
+            } else {
+                g_ram[kInputBase[core] + slot] = static_cast<std::uint16_t>(l);
+                g_ram[kInputBase[core] + 0x200 + slot] = static_cast<std::uint16_t>(r);
+            }
         }
         k.input_count += frames;
         t.madr += chunk;
@@ -349,20 +359,38 @@ void feed_input(int core) {
     }
 }
 
-void render_input(int core, const Routing &route, std::int32_t *dry, std::int32_t *wet, std::int16_t &raw_l, std::int16_t &raw_r) {
+// The input frames (ADMA) of one tick: the tick takes them out of the ring of the core before the render (TickInput), the
+// render reads the copy. Thus feed_input can fill the ring for the next tick while the render runs.
+struct TickInput {
+    unsigned count = 0;
+    unsigned slot[kBatch] = {};
+    std::int16_t frame[kBatch][2] = {};
+};
+
+void take_input(int core, TickInput &in) {
     Core &k = g_cores[core];
-    if (!k.input_count) return;
-    const unsigned slot = k.input_read;
-    check_irq(kInputBase[core] + slot, 1);
-    raw_l = k.input[slot][0];
-    raw_r = k.input[slot][1];
-    const std::int32_t l = k.input[slot][0] * static_cast<std::int16_t>(k.bvol[0]) >> 15, r = k.input[slot][1] * static_cast<std::int16_t>(k.bvol[1]) >> 15;
+    in.count = std::min<unsigned>(k.input_count, kBatch);
+    for (unsigned n = 0; n < in.count; ++n) {
+        const unsigned slot = (k.input_read + n) % kInputFrames;
+        in.slot[n] = slot;
+        in.frame[n][0] = k.input[slot][0];
+        in.frame[n][1] = k.input[slot][1];
+    }
+    k.input_read = (k.input_read + in.count) % kInputFrames;
+    k.input_count -= in.count;
+}
+
+void render_input(int core, const TickInput &in, unsigned n, const Routing &route, std::int32_t *dry, std::int32_t *wet, std::int16_t &raw_l, std::int16_t &raw_r) {
+    const Core &k = g_cores[core];
+    if (n >= in.count) return;
+    check_irq(kInputBase[core] + in.slot[n], 1);
+    raw_l = in.frame[n][0];
+    raw_r = in.frame[n][1];
+    const std::int32_t l = in.frame[n][0] * static_cast<std::int16_t>(k.bvol[0]) >> 15, r = in.frame[n][1] * static_cast<std::int16_t>(k.bvol[1]) >> 15;
     dry[0] += l;
     dry[1] += r;
     if (route.input_wet[0]) wet[0] += l;
     if (route.input_wet[1]) wet[1] += r;
-    k.input_read = (k.input_read + 1) % kInputFrames;
-    --k.input_count;
 }
 
 std::int32_t master(std::uint16_t reg) { return reg & 0x8000u ? 0x7FFF : static_cast<std::int16_t>(reg << 1); }
@@ -439,8 +467,8 @@ void run_reverb(Core &k, std::uint64_t step_base, const std::int32_t (*in)[2], s
 // Each core streams every sample into fixed rings in SPU RAM, per core c at c*0x800: input L/R (core 1's input is core 0's
 // output), voice 1, voice 3; at 0x1000+c*0x800: dry L/R, wet L/R. Those writes trip IRQA, and some games (Burnout 3:
 // IRQA 0x400) use that as their audio clock. One range check per ring per batch keeps it cheap.
-void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
-    const auto pos = static_cast<std::uint32_t>(g_next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
+void write_rings(int core, const std::int16_t (*rings)[kBatch], std::uint64_t next_tick) {
+    const auto pos = static_cast<std::uint32_t>(next_tick / (kBatch * kCyclesPerSample) % (kRingWords / kBatch) * kBatch);
     for (std::uint32_t r = 0; r < 8; ++r) {
         const std::uint32_t at = (r < 4 ? 0u : 0x1000u) + core * 0x800u + (r & 3u) * kRingWords + pos;
         for (unsigned n = 0; n < kBatch; ++n) g_ram[at + n] = static_cast<std::uint16_t>(rings[r][n]);
@@ -448,9 +476,16 @@ void write_rings(int core, const std::int16_t (*rings)[kBatch]) {
     }
 }
 
-void tick() {
-    const cost::Timer time_it(cost::kSpuTick);
-    std::int16_t out[kBatch * 2];
+// The work of one tick that does not need the tick time: the voices, the input frames, the reverb, the rings in the SPU2
+// RAM and the output samples.
+struct TickJob {
+    std::uint64_t next_tick = 0;
+    TickInput input[2];
+    std::vector<std::pair<std::uint32_t, std::uint16_t>> ram;  // deferred writes of feed_input (worker only)
+    std::int16_t out[kBatch * 2] = {};
+};
+
+void render_tick(TickJob &job) {
     std::int32_t sum[2][kBatch][2] = {}, wet[2][kBatch][2] = {}, echo[2][kBatch][2] = {};
     std::int16_t rings[2][8][kBatch] = {};
     static std::int32_t last_echo[2][2] = {};
@@ -473,9 +508,9 @@ void tick() {
         }
         std::int16_t unused[2];
         for (unsigned n = 0; n < kBatch; ++n)
-            render_input(c, route, sum[c][n], wet[c][n], c ? unused[0] : rings[0][0][n], c ? unused[1] : rings[0][1][n]);
+            render_input(c, job.input[c], n, route, sum[c][n], wet[c][n], c ? unused[0] : rings[0][0][n], c ? unused[1] : rings[0][1][n]);
         if (route.reverb) {
-            run_reverb(g_cores[c], g_next_tick / (2 * kCyclesPerSample), wet[c], echo[c], last_echo[c]);
+            run_reverb(g_cores[c], job.next_tick / (2 * kCyclesPerSample), wet[c], echo[c], last_echo[c]);
             for (unsigned n = 0; n < kBatch; ++n) {
                 rings[c][6][n] = clamp16(wet[c][n][0]);
                 rings[c][7][n] = clamp16(wet[c][n][1]);
@@ -495,21 +530,109 @@ void tick() {
             mix[0] += l;
             mix[1] += r;
         }
-        out[n * 2] = clamp16(mix[0]);
-        out[n * 2 + 1] = clamp16(mix[1]);
+        job.out[n * 2] = clamp16(mix[0]);
+        job.out[n * 2 + 1] = clamp16(mix[1]);
     }
-    write_rings(0, rings[0]);
-    write_rings(1, rings[1]);
+    write_rings(0, rings[0], job.next_tick);
+    write_rings(1, rings[1], job.next_tick);
     if (count && ++ticks % 15000 == 0)
         std::fprintf(stderr, "[spu2] %.1f voices per batch (attack %.1f decay %.1f sustain %.1f release %.1f)\n", static_cast<double>(active) / ticks,
                      static_cast<double>(phases[1]) / ticks, static_cast<double>(phases[2]) / ticks, static_cast<double>(phases[3]) / ticks, static_cast<double>(phases[4]) / ticks);
-    if (!g_first_tick) g_first_tick = kernel::now();
-    g_last_tick = kernel::now();
+    for (const auto &[at, value] : job.ram) g_ram[at] = value;
+}
+
+// PS2_SPU2_THREAD=1: the render of a tick runs on a worker thread (PLAN_PERFORMANCE E9a of fpga-recomp). The emulation thread
+// waits for it (join) before each access to the SPU2 from outside (read, write, dma, dma_stop, state, ram, the next tick).
+// The worker runs only if no interrupt of the SPU2 can occur (bit 6 of ATTR is 0 or the interrupt is already raised on both
+// cores): then check_irq does nothing in the render, and the render has no effect at the tick time. The parts at the tick
+// time stay on the emulation thread: the input frames of the tick, feed_input (it reads the IOP memory and schedules the end
+// of the DMA), the next tick. The output (WAV files, sink) is written at the join, in the order of the ticks.
+class TickWorker {
+public:
+    TickWorker() : thread_([this] { loop(); }) {}
+    void start() {
+        state_.store(kWork, std::memory_order_release);
+        state_.notify_one();
+    }
+    // true if a job was in progress
+    bool join() {
+        if (state_.load(std::memory_order_acquire) == kIdle) return false;
+        while (state_.load(std::memory_order_acquire) != kDone) spin();
+        state_.store(kIdle, std::memory_order_relaxed);
+        return true;
+    }
+    TickJob job;
+
+private:
+    enum : int { kIdle = 0, kWork = 1, kDone = 2 };
+    static void spin() {
+#if defined(__aarch64__)
+        asm volatile("yield");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    void loop() {
+        for (;;) {
+            state_.wait(kIdle, std::memory_order_acquire);
+            state_.wait(kDone, std::memory_order_acquire);
+            if (state_.load(std::memory_order_acquire) != kWork) continue;
+            render_tick(job);
+            state_.store(kDone, std::memory_order_release);
+        }
+    }
+    std::atomic<int> state_{kIdle};
+    std::thread thread_;
+};
+
+TickWorker *tick_worker() {
+    static TickWorker *const worker = os::env("PS2_SPU2_THREAD") == "1" ? new TickWorker : nullptr;
+    return worker;
+}
+
+void put_output(const std::int16_t *out) {
     g_chip_wav.write(out, kBatch);
     g_out_wav.write(out, kBatch);
     if (g_sink) g_sink(out, kBatch);
-    feed_input(0);
-    feed_input(1);
+}
+
+// the end of the render of the last tick on the worker: its output
+void join() {
+    TickWorker *w = tick_worker();
+    if (w && w->join()) put_output(w->job.out);
+}
+
+bool irq_possible() {
+    for (const Core &k : g_cores)
+        if ((k.attr & 0x40u) && !k.irq) return true;
+    return false;
+}
+
+void tick() {
+    const cost::Timer time_it(cost::kSpuTick);
+    join();
+    TickWorker *w = tick_worker();
+    const bool async = w && !irq_possible();
+    static TickJob local;
+    TickJob &job = async ? w->job : local;
+    job.next_tick = g_next_tick;
+    job.ram.clear();
+    take_input(0, job.input[0]);
+    take_input(1, job.input[1]);
+    if (!async) render_tick(job);
+    if (!g_first_tick) g_first_tick = kernel::now();
+    g_last_tick = kernel::now();
+    if (async) {
+        g_defer_ram = &job.ram;
+        feed_input(0);
+        feed_input(1);
+        g_defer_ram = nullptr;
+        w->start();
+    } else {
+        put_output(job.out);
+        feed_input(0);
+        feed_input(1);
+    }
     g_next_tick += kBatch * kCyclesPerSample;
     kernel::schedule(g_next_tick, kernel::Job{kernel::kJobSpuTick});
 }
@@ -711,6 +834,7 @@ void write_global(std::uint32_t off, std::uint32_t value) {
 }
 
 void reset() {
+    join();
     kernel::register_job(kernel::kJobSpuTick, [](const kernel::Job &) { tick(); });
     std::fill(g_ram.begin(), g_ram.end(), 0);
     for (Core &k : g_cores) k = Core{};
@@ -726,9 +850,13 @@ void reset() {
     if (!out.empty() && out != chip && !g_sink && g_out_wav.open(out)) std::fprintf(stderr, "[spu2] writing the sound to %s (no sound device)\n", out.c_str());
 }
 
-std::uint16_t *ram() { return g_ram.data(); }
+std::uint16_t *ram() {
+    join();
+    return g_ram.data();
+}
 
 std::uint32_t read(std::uint32_t a, unsigned size) {
+    join();
     keep_ticking();
     const std::uint32_t off = a & 0x7FEu;
     std::uint32_t value = 0;
@@ -741,6 +869,7 @@ std::uint32_t read(std::uint32_t a, unsigned size) {
 }
 
 void write(std::uint32_t a, std::uint32_t v, unsigned size) {
+    join();
     keep_ticking();
     if (size == 4) {
         write(a, v & 0xFFFFu, 2);
@@ -760,6 +889,7 @@ void write(std::uint32_t a, std::uint32_t v, unsigned size) {
 }
 
 void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int channel) {
+    join();
     keep_ticking();
     Core &k = g_cores[core];
     if (to_spu && (k.admas & (1u << core))) {
@@ -786,6 +916,7 @@ void dma(int core, std::uint32_t madr, std::uint32_t words, bool to_spu, int cha
 // input buffer are dropped, as the stopped channel would not have sent them. Without this the old blocks stay in the queue, play ahead of
 // the blocks of the next transfer and keep the stream one block off for as long as the game streams.
 void dma_stop(int core) {
+    join();
     Core &k = g_cores[core];
     static const bool trace_adma = std::getenv("PS2_TRACE_ADMA") != nullptr;
     if (trace_adma && !k.transfers.empty())
@@ -797,6 +928,7 @@ void dma_stop(int core) {
 void set_sink(std::function<void(const std::int16_t *, std::size_t)> sink) { g_sink = std::move(sink); }
 
 void dump_voices() {
+    join();
     for (int c = 0; c < 2; ++c) {
         const Core &k = g_cores[c];
         std::fprintf(stderr, "[spu2] core %d master volume %04X %04X dry %04X %04X wet %04X %04X input %04X %04X attr %04X admas %04X\n", c, k.mvol[0], k.mvol[1], k.avol[0], k.avol[1],
@@ -819,6 +951,7 @@ void dump_voices() {
 // Called when the run ends (with PS2_DUMP_AUDIO set): closes the files the sound went into while it ran, the one path names
 // included. A file left open is closed when the program exits normally, or keeps its last header update.
 void dump_audio(const char *) {
+    join();
     g_chip_wav.close();
     g_out_wav.close();
 }
@@ -828,6 +961,7 @@ void dump_audio(const char *) {
 namespace ps2::iop::spu2 {
 
 void state(ps2::state::Stream &s) {
+    join();
     s.tag("spu2");
     s.vec(g_ram);
     for (Core &k : g_cores) {
