@@ -66,7 +66,9 @@ Ring &vu();
 // unit thread reads. Without it vu2() is not active and the vector unit thread reads vu().
 Ring &vu2();
 bool vif_active();
-Role &role();
+// The role of this thread. Inline: the VIF, GIF and VU code ask for it often (one TLS access, no call).
+extern thread_local Role g_role;
+inline Role &role() { return g_role; }
 Ring &outbox();
 
 bool active();
