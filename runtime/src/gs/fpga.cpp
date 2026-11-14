@@ -376,6 +376,7 @@ private:
     std::uint32_t border_w_ = 0, border_h_ = 0;  // live: picture size of the last black border
     gsfpga_region_t fb_region_{}; // live: the dumb buffer (physical address of debugfs, no map)
     std::uint64_t n_flip_errors_ = 0;
+    bool drm_lost_ = false;       // live: a flip did not complete in 1 s (no HDMI sink, no vblank)
     void open_display(bool pal);
     void close_display();
     gsfpga_fb_cfg_t reserved_fb() const;
@@ -1256,8 +1257,21 @@ void Fpga::present(const Vsync &v, bool drain_first, std::chrono::steady_clock::
         }
     }
     tp[4] = clk::now();
-    if (live_ && gs_drm_wait(&drm_, 1000u) != 0 && n_flip_errors_++ < 3)  // K69: the display shows the front buffer now
-        std::fprintf(stderr, "[gs-fpga] DRM wait for the flip: no event\n");
+    // K69: the display shows the front buffer now. Without an HDMI sink there is no vblank and the flip does not complete.
+    // Then each vsync would wait 1 s. After one timeout the display is lost: the vsync only looks for the event (1 ms)
+    // and does not wait for a vblank. When the event comes again, the display is back.
+    if (live_ && !drm_lost_) {
+        if (gs_drm_wait(&drm_, 1000u) != 0) {
+            if (n_flip_errors_++ < 3) std::fprintf(stderr, "[gs-fpga] DRM wait for the flip: no event\n");
+            if (drm_.pending) {
+                drm_lost_ = true;
+                std::fprintf(stderr, "[gs-fpga] vsync %llu: no flip event in 1 s, the HDMI display is lost\n", static_cast<unsigned long long>(v.frame));
+            }
+        }
+    } else if (live_ && drm_.pending && gs_drm_wait(&drm_, 1u) == 0) {
+        drm_lost_ = false;
+        std::fprintf(stderr, "[gs-fpga] vsync %llu: flip event, the HDMI display is back\n", static_cast<unsigned long long>(v.frame));
+    }
     // gs_fbout does not write the border of a picture that is smaller than the buffer: the pixels of a larger
     // picture before stay there (GoW2: 640 to 512 pixels). At each change of the size, the border becomes black.
     if (live_ && (v.regs.pmode & 3u)) {
