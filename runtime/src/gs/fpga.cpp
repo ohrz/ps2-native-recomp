@@ -373,6 +373,7 @@ private:
     bool display_pal_ = false;    // the PAL bit at the open of the display
     bool live_ = false;           // the frame buffers are in the DRM dumb buffer of drm_
     gs_drm_t drm_{};              // live: used in the render thread only
+    std::uint32_t border_w_ = 0, border_h_ = 0;  // live: picture size of the last black border
     gsfpga_region_t fb_region_{}; // live: the dumb buffer (physical address of debugfs, no map)
     std::uint64_t n_flip_errors_ = 0;
     void open_display(bool pal);
@@ -1257,6 +1258,15 @@ void Fpga::present(const Vsync &v, bool drain_first, std::chrono::steady_clock::
     tp[4] = clk::now();
     if (live_ && gs_drm_wait(&drm_, 1000u) != 0 && n_flip_errors_++ < 3)  // K69: the display shows the front buffer now
         std::fprintf(stderr, "[gs-fpga] DRM wait for the flip: no event\n");
+    // gs_fbout does not write the border of a picture that is smaller than the buffer: the pixels of a larger
+    // picture before stay there (GoW2: 640 to 512 pixels). At each change of the size, the border becomes black.
+    if (live_ && (v.regs.pmode & 3u)) {
+        std::uint32_t pw = 0, ph = 0;
+        if (picture_size(v.regs, pw, ph) && (pw != border_w_ || ph != border_h_)) {
+            gs_drm_clear_border(&drm_, pw, ph);
+            border_w_ = pw, border_h_ = ph;
+        }
+    }
     if (fb_ok_ && (v.regs.pmode & 3u)) {  // PMODE EN1 or EN2: gs_pcrtc has a picture
         const int r = gsfpga_disp_start(&dev_, kFrameUs);
         if (r != GSFPGA_OK) return fail("start of a display frame", r);

@@ -1278,6 +1278,15 @@ bool present(const DisplayRegs &r) {
 
 bool display(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) { return display(display_regs(), rgba, width, height); }
 
+bool picture_size(const DisplayRegs &r, std::uint32_t &width, std::uint32_t &height) {
+    const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
+    if (circuit < 0) return false;
+    const std::uint64_t disp = r.display[circuit];
+    width = ((static_cast<std::uint32_t>(disp >> 32) & 0xFFFu) + 1) / ((static_cast<std::uint32_t>(disp >> 23) & 0xFu) + 1);
+    height = display_height(disp, r.smode2);
+    return width && height && width <= 2048 && height <= 2048;
+}
+
 bool display(const DisplayRegs &r, std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height) {
     const int circuit = (r.pmode & 2u) ? 1 : (r.pmode & 1u) ? 0 : -1;
     if (circuit < 0) return false;
