@@ -62,6 +62,9 @@
 void register_generated_code();
 void register_generated_vu();
 
+// Profile runtime of clang (only in a PGO build): weak, thus a usual build has no reference to it.
+extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
+
 namespace {
 
 // The game folder port.sh made (games/<name>): --game-dir when given, else the first of the program's folder, its parent and the
@@ -795,6 +798,8 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     stop_alsa_sound();
 #endif
     std::fflush(nullptr);
+    // A build with -fprofile-instr-generate (PGO) writes its profile at exit, but std::_Exit runs no exit handlers.
+    if (__llvm_profile_write_file) __llvm_profile_write_file();
     std::_Exit(result);
 }
 
