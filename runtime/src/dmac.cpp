@@ -197,7 +197,16 @@ void interleave(int ch, Block block) {
     }
 }
 
+// At the end of a DMA of VIF1 the words go to the vector unit thread (vif::publish).
+struct PublishVif1 {
+    int ch;
+    ~PublishVif1() {
+        if (ch == 1) vif::publish();
+    }
+};
+
 void run_normal(int ch) {
+    const PublishVif1 publish{ch};
     Channel &c = g_ch[ch];
     if (ch == 8) {
         if (interleaved(c)) {
@@ -240,6 +249,7 @@ bool chain_ends_after_current(const Channel &c) {
 }
 
 void run_chain(int ch) {
+    const PublishVif1 publish{ch};
     Channel &c = g_ch[ch];
     const bool mfifo = ch == 1 && mfifo_vif1();
     if (c.qwc) {

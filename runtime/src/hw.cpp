@@ -386,7 +386,11 @@ void read128(std::uint32_t a, Reg128 &out) {
 void write128(std::uint32_t a, const Reg128 &v) {
     const auto *bytes = reinterpret_cast<const std::uint8_t *>(&v);
     if (a >= 0x10004000u && a < 0x10005000u) { vif::transfer(0, bytes, 1); return; }
-    if (a >= 0x10005000u && a < 0x10006000u) { vif::transfer(1, bytes, 1); return; }
+    if (a >= 0x10005000u && a < 0x10006000u) {
+        vif::transfer(1, bytes, 1);
+        vif::publish();
+        return;
+    }
     if (a >= 0x10006000u && a < 0x10007000u) { gif::transfer(3, bytes, 1); return; }
     if (a >= 0x10007010u && a < 0x10007020u) { ipu::write_fifo(bytes); return; }
     report("write128", a, v.d[0]);

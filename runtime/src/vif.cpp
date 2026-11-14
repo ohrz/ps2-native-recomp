@@ -725,7 +725,7 @@ void stats() {
 // `count` words, not quadwords: the 64 bits of a DMA tag that a chain with the tag transfer enabled sends ahead of its data are two
 // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
-    if (shadow(unit)) gs::queue::vu().post(gs::queue::kVif1, count, 0, words, count * 4);
+    if (shadow(unit)) gs::queue::vu().post_batch(gs::queue::kVif1, words, count);  // dmac publishes at the end of the DMA
     Unit &u = state(unit);
     g_hist[hist_index(unit)].received += count;
     if (u.pending.empty() && !u.stalled) {
@@ -737,6 +737,10 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
     u.pending.resize(old + static_cast<std::size_t>(count));
     std::memcpy(u.pending.data() + old, words, static_cast<std::size_t>(count) * 4);
     process(unit);
+}
+
+void publish() {
+    if (shadow(1)) gs::queue::vu().publish();
 }
 
 void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc) {

@@ -26,7 +26,7 @@ class Ring {
 public:
     void start(std::size_t capacity);
     bool active() const { return capacity_ != 0; }
-    bool empty() const { return head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }  // everything posted is done (a message is popped after its work)
+    bool empty() const { return !batch_open() && head_.load(std::memory_order_acquire) == tail_.load(std::memory_order_acquire); }  // everything posted is done (a message is popped after its work)
     // lazy: do not wake a sleeping consumer for this message until the messages that did not wake it hold PS2_LAZY_WAKE_KB or more.
     // The producer must call flush() before it waits for anything that the consumer must do first (lazy posts only).
     void post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy = false);
@@ -35,9 +35,18 @@ public:
     void wait_for_work(int timeout_ms);
     void wake();
     void flush();  // producer: wake a sleeping consumer for the lazy posts
+    // Producer: add the words to the open message of this type (arg0 counts the words) or open a new one. The consumer
+    // sees the open message after publish(), flush(), the next post() or when it holds kBatchBytes.
+    void post_batch(Type type, const std::uint32_t *words, std::uint32_t count);
+    void publish();
+    bool batch_open() const { return open_at_ != kNone; }  // producer only
 
 private:
     void wake_consumer();
+    void put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy, bool hold);
+    static constexpr std::uint64_t kNone = ~0ull, kBatchBytes = 16384;
+    std::uint64_t open_at_ = kNone;  // producer only: ring position of the header of the open batch, not published
+    std::uint64_t open_end_ = 0;     // producer only: the head after the open batch
     std::unique_ptr<std::uint8_t[]> buffer_;
     std::uint64_t capacity_ = 0;
     // One cache line for each writer. The producer writes head_ and posted_, the consumer writes tail_ and freed_. Each waiting flag

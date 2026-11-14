@@ -126,7 +126,46 @@ void Ring::start(std::size_t capacity) {
     capacity_ = capacity;
 }
 
+void Ring::publish() {
+    if (open_at_ == kNone) return;
+    open_at_ = kNone;
+    head_.store(open_end_, std::memory_order_seq_cst);  // the same pairing with consumer_waiting_ as in put
+    if (consumer_waiting_.load(std::memory_order_seq_cst)) wake_consumer();
+}
+
+// The DMA of VIF1 gives about two kVif1 messages for each tag (the two words of the tag, then the data). One message for each
+// run of words gives fewer headers, fewer head stores and fewer wakes. The data of an open batch is contiguous in the ring:
+// when the words do not fit before the end of the ring or in the free space, the batch is published and a new one opens.
+void Ring::post_batch(Type type, const std::uint32_t *words, std::uint32_t count) {
+    const std::uint32_t bytes = count * 4u;
+    if (open_at_ != kNone) {
+        std::uint8_t *at = buffer_.get() + open_at_ % capacity_;
+        Header h;
+        std::memcpy(&h, at, sizeof h);
+        const std::uint64_t total = std::uint64_t{h.bytes} + bytes;
+        const std::uint64_t end = open_at_ + sizeof(Header) + align16(total);
+        if (h.type == type && total <= kBatchBytes && open_at_ % capacity_ + sizeof(Header) + align16(total) <= capacity_ &&
+            end - tail_.load(std::memory_order_acquire) <= capacity_) {
+            std::memcpy(at + sizeof h + h.bytes, words, bytes);
+            h.bytes = static_cast<std::uint32_t>(total);
+            h.arg0 += count;
+            std::memcpy(at, &h, sizeof h);
+            open_end_ = end;
+            if (total >= kBatchBytes) publish();
+            return;
+        }
+        publish();
+    }
+    put(type, count, 0, words, bytes, false, bytes < kBatchBytes);  // hold: the head stays unpublished
+}
+
 void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy) {
+    publish();
+    put(type, arg0, arg1, data, bytes, lazy, false);
+}
+
+// hold: the message opens a batch (post_batch), its head is not published.
+void Ring::put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy, bool hold) {
     const std::uint64_t need = sizeof(Header) + align16(bytes);
     std::uint64_t head = head_.load(std::memory_order_relaxed);
     for (;;) {
@@ -154,6 +193,11 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
     const Header h{type, bytes, arg0, arg1};
     std::memcpy(at, &h, sizeof h);
     if (bytes) std::memcpy(at + sizeof h, data, bytes);
+    if (hold) {
+        open_at_ = head;
+        open_end_ = head + need;
+        return;
+    }
     // Sequentially consistent store and load: either the consumer sees the new head after it set consumer_waiting_, or the
     // load below sees the flag (wait_for_work does the opposite order).
     head_.store(head + need, std::memory_order_seq_cst);
@@ -175,6 +219,7 @@ void Ring::wake_consumer() {
 }
 
 void Ring::flush() {
+    publish();
     if (!lazy_bytes_) return;
     lazy_bytes_ = 0;
     if (consumer_waiting_.load(std::memory_order_seq_cst)) wake_consumer();
