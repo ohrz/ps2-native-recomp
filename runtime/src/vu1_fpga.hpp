@@ -18,6 +18,9 @@
 //               (the interpreter or the compiled programs run on a memory that only the commands
 //               change). Use it to check the commands on a PC: the pictures must be the same as
 //               without the variable.
+//               sync: a DATA command after FLUSH, FLUSHE or FLUSHA (until the next RUN) has the bit 121 of the tag
+//               (bit 57 of the high word). The unit (DOVL of vu1_port.vhd) then writes only after the end of the program.
+//               A DATA command without the bit can write while the program runs, as VIF1 UNPACK on the PS2.
 //               Limit: a direct write of the EE into the memories of VU1 (0x11008000,
 //               0x1100C000) does not go to the FPGA. The model has the same limit.
 // ----------------------------------------------------------------------------------
@@ -39,6 +42,8 @@ void code(std::uint32_t first, std::uint32_t count);
 // UNPACK: num quadwords from the qword addr. After each wl quadwords the address goes forward by skip more. Bit 4 * row + lane
 // of wmask = 1: the write changes that lane (row = the number of the quadword in its cycle, a maximum of 3). The data is in view().
 void data(std::uint32_t addr, std::uint32_t num, std::uint32_t wl, std::uint32_t skip, std::uint32_t wmask);
+// FLUSH, FLUSHE, FLUSHA of VIF1: the next DATA commands wait for the end of the program (until the next RUN).
+void flush();
 // Start of a program at the byte address pc, or after the last program (cont, MSCNT).
 void run(std::uint32_t pc, std::uint32_t top, std::uint32_t itop, bool cont);
 // Start from the EE (ctc2 to CMSAR1): TOP and ITOP keep the values of the last start.

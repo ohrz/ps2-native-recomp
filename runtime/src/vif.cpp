@@ -518,7 +518,9 @@ void execute(int unit, std::uint32_t cmd, const std::uint32_t *data, const Ctx &
         else gif::set_path3_masked((imm >> 15) & 1u);
         break;
     case 0x07: u.mark = imm; u.stat |= kStatMrk; break;
-    case 0x10: case 0x11: case 0x13: break;
+    case 0x10: case 0x11: case 0x13:
+        if (unit == 1 && !c.dry && vu1fpga::enabled()) vu1fpga::flush();  // the next UNPACK waits for the end of VU1
+        break;
     case 0x14: case 0x15: run_vu(unit, imm * 8u, c); break;
     case 0x17: run_vu(unit, c.dry || staged() ? 0u : vu::tpc(unit), c, true); break;
     case 0x20: u.mask = data[0]; break;

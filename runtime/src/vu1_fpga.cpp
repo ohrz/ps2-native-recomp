@@ -48,6 +48,8 @@ alignas(64) std::uint8_t g_unit[16384];  // model: the data memory of the unit
 std::vector<std::uint8_t> g_packet;
 std::uint64_t g_commands[4], g_quadwords, g_code_differences;
 std::uint32_t g_top, g_itop;
+bool g_sync;                     // a FLUSH after the last RUN: DATA commands get the sync bit
+std::uint64_t g_sync_data;       // DATA commands with the sync bit
 
 void begin(std::uint32_t op, std::uint32_t nloop, std::uint64_t hi) {
     const std::uint64_t lo = nloop | (static_cast<std::uint64_t>(kMagic) << 16) | (2ull << 58);
@@ -129,8 +131,10 @@ void code(std::uint32_t first, std::uint32_t count) {
 
 void data(std::uint32_t addr, std::uint32_t num, std::uint32_t wl, std::uint32_t skip, std::uint32_t wmask) {
     if (!num) return;
+    if (g_sync) ++g_sync_data;
     begin(2, num, (static_cast<std::uint64_t>(addr & 0x3FFu) << 8) | (static_cast<std::uint64_t>(wl & 0x1FFu) << 24) |
-                      (static_cast<std::uint64_t>(skip & 0xFFu) << 33) | (static_cast<std::uint64_t>(wmask & 0xFFFFu) << 41));
+                      (static_cast<std::uint64_t>(skip & 0xFFu) << 33) | (static_cast<std::uint64_t>(wmask & 0xFFFFu) << 41) |
+                      (static_cast<std::uint64_t>(g_sync ? 1u : 0u) << 57));
     std::uint32_t a = addr, cycle = 0;
     for (std::uint32_t i = 0; i < num; ++i) {
         std::memcpy(g_packet.data() + 16u + i * 16u, g_view + (a & 0x3FFu) * 16u, 16);
@@ -143,7 +147,10 @@ void data(std::uint32_t addr, std::uint32_t num, std::uint32_t wl, std::uint32_t
     send();
 }
 
+void flush() { g_sync = true; }
+
 void run(std::uint32_t pc, std::uint32_t top, std::uint32_t itop, bool cont) {
+    g_sync = false;
     g_top = top;
     g_itop = itop;
     begin(3, 0, (static_cast<std::uint64_t>(pc & 0x3FFFu) << 8) | (static_cast<std::uint64_t>(top & 0x3FFu) << 24) |
@@ -167,9 +174,10 @@ void resync() {
 
 void stats() {
     if (!enabled()) return;
-    std::fprintf(stderr, "[vu1-fpga] %s: CODE %llu DATA %llu RUN %llu, %llu quadwords, %llu code pairs that differ in the model\n",
+    std::fprintf(stderr, "[vu1-fpga] %s: CODE %llu DATA %llu (%llu with sync) RUN %llu, %llu quadwords, %llu code pairs that differ in the model\n",
                  mode() == Mode::model ? "model" : "fpga", static_cast<unsigned long long>(g_commands[1]),
-                 static_cast<unsigned long long>(g_commands[2]), static_cast<unsigned long long>(g_commands[3]),
+                 static_cast<unsigned long long>(g_commands[2]), static_cast<unsigned long long>(g_sync_data),
+                 static_cast<unsigned long long>(g_commands[3]),
                  static_cast<unsigned long long>(g_quadwords), static_cast<unsigned long long>(g_code_differences));
 }
 
