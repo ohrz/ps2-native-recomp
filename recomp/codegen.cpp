@@ -584,8 +584,35 @@ private:
         line("}");
     }
 
+    // A delay loop: "L: addiu r, r, -1; nop ...; bne r, zero, L; nop". The loop has no effect other than r and the
+    // budget. delay_loop() gives the register, or 0 when the branch at a is not such a loop.
+    std::uint32_t delay_loop(const Insn &i, const Insn &ds) const {
+        if (i.op != Bne || ds.word != 0 || options_.toggles.count(ds.pc)) return 0;
+        const std::uint32_t a = i.pc, t = i.branch_target_of();
+        const std::uint32_t r = i.rt() == 0 ? i.rs() : i.rs() == 0 ? i.rt() : 0;
+        if (r == 0 || t >= a || a - t > 64 || !in_unit(t) || !have_label(t) || labels_.count(a + 4)) return 0;
+        unsigned counters = 0;
+        for (std::uint32_t p = t; p < a; p += 4) {
+            if (!p_.is_code(p) || (p != t && labels_.count(p)) || options_.toggles.count(p)) return 0;
+            const Insn x = at(p);
+            if (x.word == 0) continue;
+            if (x.op != Addiu || x.rs() != r || x.rt() != r || x.simm() != -1 || field(x)) return 0;
+            ++counters;
+        }
+        if (labels_.count(a) || counters != 1) return 0;
+        return r;
+    }
+
     void control(const Insn &i, const Insn &ds) {
         const std::uint32_t a = i.pc, ret = a + 8;
+        // Run all loop passes that the budget permits at once (KNOWLEDGE K198). Each pass costs the same budget k, and
+        // at least one pass stays for the normal branch, so the counter, the budget and the preemption point are the same
+        // as with single passes.
+        if (const std::uint32_t r = delay_loop(i, ds); r != 0) {
+            const std::uint32_t k = pending_ + 2;
+            line(std::format("{{ const std::uint32_t v = {}; if (v > 1u && c.budget >= {}) {{ const std::uint32_t m = std::min<std::uint32_t>(v - 1u, static_cast<std::uint32_t>(c.budget) / {}u); set32(c.r[{}], v - m); c.budget -= static_cast<std::int32_t>(m * {}u); }} }}",
+                             w(r), k, k, r, k));
+        }
         line(std::format("c.budget -= {};", pending_ + 2));
         pending_ = 0;
         if (complex_slot(ds)) {
