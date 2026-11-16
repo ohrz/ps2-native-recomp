@@ -37,16 +37,30 @@ public:
     void flush();  // producer: wake a sleeping consumer for the lazy posts
     // Producer: add the words to the open message of this type (arg0 counts the words) or open a new one. The consumer
     // sees the open message after publish(), flush(), the next post() or when it holds kBatchBytes.
-    void post_batch(Type type, const std::uint32_t *words, std::uint32_t count);
+    // stable: the words do not change until the next publish() (VIF1 DMA data in the EE memory, dmac.cpp). With the copy
+    // thread (start_copier), the copy of large pieces then runs on that thread.
+    void post_batch(Type type, const std::uint32_t *words, std::uint32_t count, bool stable = false);
     void publish();
-    bool batch_open() const { return open_at_ != kNone; }  // producer only
+    bool batch_open() const { return open_at_ != kNone || sealed_end_ != kNone; }  // producer only
+    // PS2_VIF_COPY=1: a thread copies the stable pieces of post_batch into the ring. A batch is published only after its
+    // copies are done. A full batch is published when the next batch is full (one batch later), thus the copy of a batch runs
+    // in parallel to the work of the producer on the next pieces.
+    void start_copier();
 
 private:
+    struct Copier;
     void wake_consumer();
-    void put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy, bool hold);
+    void put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy, bool hold, bool stable = false);
+    void copy_in(std::uint8_t *to, const void *from, std::uint32_t bytes, bool stable);
+    void wait_copies(std::uint64_t seq);
+    void seal();
     static constexpr std::uint64_t kNone = ~0ull, kBatchBytes = 16384;
     std::uint64_t open_at_ = kNone;  // producer only: ring position of the header of the open batch, not published
     std::uint64_t open_end_ = 0;     // producer only: the head after the open batch
+    std::uint64_t wpos_ = 0;         // producer only: the end of all written messages (head_ is the published end)
+    std::uint64_t sealed_end_ = kNone;  // producer only (copier): the end of a full batch that is not published
+    std::uint64_t sealed_seq_ = 0;      // producer only (copier): the copies that the sealed batch needs
+    Copier *copier_ = nullptr;
     std::unique_ptr<std::uint8_t[]> buffer_;
     std::uint64_t capacity_ = 0;
     // One cache line for each writer. The producer writes head_ and posted_, the consumer writes tail_ and freed_. Each waiting flag

@@ -197,11 +197,17 @@ void interleave(int ch, Block block) {
     }
 }
 
-// At the end of a DMA of VIF1 the words go to the vector unit thread (vif::publish).
+// At the end of a DMA of VIF1 the words go to the vector unit thread (vif::publish). The EE does not run during the DMA, thus
+// the source data stays the same until then (vif::g_dma_stable). publish() waits for the copy thread (PS2_VIF_COPY=1).
 struct PublishVif1 {
     int ch;
+    explicit PublishVif1(int c) : ch(c) {
+        if (ch == 1) vif::g_dma_stable = true;
+    }
     ~PublishVif1() {
-        if (ch == 1) vif::publish();
+        if (ch != 1) return;
+        vif::publish();
+        vif::g_dma_stable = false;
     }
 };
 

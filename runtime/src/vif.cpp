@@ -7,6 +7,7 @@
 #include "vu1_fpga.hpp"
 #include "vu_micro.hpp"
 
+#include "ps2/memory.hpp"
 #include "ps2/state.hpp"
 
 #include <algorithm>
@@ -47,6 +48,12 @@ bool staged() { return gs::queue::role() == gs::queue::Role::Vif; }
 // The VIF thread's own copy of the VU1 data memory. UNPACK writes it, then the written qwords go to the vector unit thread.
 alignas(16) std::uint8_t g_stage[16384];
 std::vector<std::uint8_t> g_stage_out;
+}
+
+bool g_dma_stable = false;
+
+namespace {
+
 bool shadow(int unit) { return unit == 1 && gs::queue::vu_active() && !on_vu_thread(); }
 Unit &state(int unit) { return unit == 1 && on_vu_thread() ? g_vu_side : g_units[unit]; }
 
@@ -727,7 +734,11 @@ void stats() {
 // `count` words, not quadwords: the 64 bits of a DMA tag that a chain with the tag transfer enabled sends ahead of its data are two
 // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
-    if (shadow(unit)) gs::queue::vu().post_batch(gs::queue::kVif1, words, count);  // dmac publishes at the end of the DMA
+    if (shadow(unit)) {  // dmac publishes at the end of the DMA
+        const auto *p = reinterpret_cast<const std::uint8_t *>(words);
+        const bool stable = g_dma_stable && p >= PS2_RAM && p + std::size_t{count} * 4u <= PS2_RAM + kRamSize;
+        gs::queue::vu().post_batch(gs::queue::kVif1, words, count, stable);
+    }
     Unit &u = state(unit);
     g_hist[hist_index(unit)].received += count;
     if (u.pending.empty() && !u.stalled) {

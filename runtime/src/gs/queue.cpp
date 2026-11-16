@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <ctime>
+#include <thread>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -125,17 +126,137 @@ void Ring::start(std::size_t capacity) {
     capacity_ = capacity;
 }
 
-void Ring::publish() {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+// The copy thread (PS2_VIF_COPY=1). Jobs go through a ring of kJobs entries: the producer writes submitted, the thread writes done.
+// While the producer has given jobs in the last kSpinUs, the thread looks for new jobs without a sleep.
+struct Ring::Copier {
+    struct Job {
+        std::uint8_t *to;
+        const void *from;
+        std::uint32_t bytes;
+    };
+    static constexpr std::uint64_t kJobs = 4096, kMinBytes = 512;
+    static constexpr int kSpinUs = 200;
+    Job jobs[kJobs];
+    alignas(64) std::atomic<std::uint64_t> submitted{0};
+    std::atomic<std::uint32_t> wake_word{0};
+    alignas(64) std::atomic<std::uint64_t> done{0};
+    std::atomic<std::uint32_t> sleeping{0};
+    std::uint64_t n_jobs = 0, n_bytes = 0, n_waits = 0, wait_ns = 0;  // producer only
+
+    void loop() {
+        std::uint64_t at = 0;
+        auto last = std::chrono::steady_clock::now();
+        for (;;) {
+            const std::uint64_t until = submitted.load(std::memory_order_acquire);
+            if (at != until) {
+                for (; at != until; ++at) {
+                    const Job &j = jobs[at % kJobs];
+                    std::memcpy(j.to, j.from, j.bytes);
+                    done.store(at + 1, std::memory_order_release);
+                }
+                last = std::chrono::steady_clock::now();
+                continue;
+            }
+            if (std::chrono::steady_clock::now() - last < std::chrono::microseconds(kSpinUs)) {
+#if defined(__aarch64__)
+                asm volatile("yield");
+#elif defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+                continue;
+            }
+            const std::uint32_t seen = wake_word.load(std::memory_order_acquire);
+            sleeping.store(1, std::memory_order_seq_cst);
+            if (submitted.load(std::memory_order_seq_cst) == at) futex_wait(wake_word, seen, 50);
+            sleeping.store(0, std::memory_order_relaxed);
+            last = std::chrono::steady_clock::now();
+        }
+    }
+};
+
+#else
+struct Ring::Copier {
+    std::atomic<std::uint64_t> submitted{0}, done{0};
+    std::uint64_t n_jobs = 0, n_bytes = 0, n_waits = 0, wait_ns = 0;
+};
+#endif
+
+void Ring::start_copier() {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    if (copier_) return;
+    copier_ = new Copier;
+    std::thread([c = copier_] { c->loop(); }).detach();
+    std::fprintf(stderr, "[queue] PS2_VIF_COPY: a thread copies the VIF1 DMA data into the ring\n");
+#endif
+}
+
+void Ring::copy_in(std::uint8_t *to, const void *from, std::uint32_t bytes, bool stable) {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    if (stable && copier_ && bytes >= Copier::kMinBytes) {
+        Copier &c = *copier_;
+        const std::uint64_t s = c.submitted.load(std::memory_order_relaxed);
+        while (s - c.done.load(std::memory_order_acquire) >= Copier::kJobs) {
+        }
+        c.jobs[s % Copier::kJobs] = Copier::Job{to, from, bytes};
+        c.submitted.store(s + 1, std::memory_order_seq_cst);
+        if (c.sleeping.load(std::memory_order_seq_cst)) {
+            c.wake_word.fetch_add(1);
+            futex_wake(c.wake_word);
+        }
+        ++c.n_jobs;
+        c.n_bytes += bytes;
+        return;
+    }
+#endif
+    std::memcpy(to, from, bytes);
+}
+
+void Ring::wait_copies(std::uint64_t seq) {
+    if (!copier_) return;
+    Copier &c = *copier_;
+    if (c.done.load(std::memory_order_acquire) >= seq) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (c.done.load(std::memory_order_acquire) < seq) {
+#if defined(__aarch64__)
+        asm volatile("yield");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    ++c.n_waits;
+    c.wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (qs_on() && c.n_waits % 4096 == 0)
+        std::fprintf(stderr, "[queue] PS2_VIF_COPY: %llu jobs, %.1f MB, %llu waits of the producer, %.1f ms waited\n", static_cast<unsigned long long>(c.n_jobs),
+                     c.n_bytes / 1048576.0, static_cast<unsigned long long>(c.n_waits), c.wait_ns / 1e6);
+}
+
+// copier: the full open batch waits for one batch; the batch sealed before it is published now.
+void Ring::seal() {
     if (open_at_ == kNone) return;
+    if (sealed_end_ != kNone) {
+        wait_copies(sealed_seq_);
+        head_.store(sealed_end_, std::memory_order_seq_cst);
+        if (consumer_waiting_.load(std::memory_order_seq_cst)) wake_consumer();
+    }
+    sealed_end_ = open_end_;
+    sealed_seq_ = copier_->submitted.load(std::memory_order_relaxed);
     open_at_ = kNone;
-    head_.store(open_end_, std::memory_order_seq_cst);  // the same pairing with consumer_waiting_ as in put
+}
+
+void Ring::publish() {
+    if (open_at_ == kNone && sealed_end_ == kNone) return;
+    if (copier_) wait_copies(copier_->submitted.load(std::memory_order_relaxed));
+    open_at_ = kNone;
+    sealed_end_ = kNone;
+    head_.store(wpos_, std::memory_order_seq_cst);  // the same pairing with consumer_waiting_ as in put
     if (consumer_waiting_.load(std::memory_order_seq_cst)) wake_consumer();
 }
 
 // The DMA of VIF1 gives about two kVif1 messages for each tag (the two words of the tag, then the data). One message for each
 // run of words gives fewer headers, fewer head stores and fewer wakes. The data of an open batch is contiguous in the ring:
 // when the words do not fit before the end of the ring or in the free space, the batch is published and a new one opens.
-void Ring::post_batch(Type type, const std::uint32_t *words, std::uint32_t count) {
+void Ring::post_batch(Type type, const std::uint32_t *words, std::uint32_t count, bool stable) {
     const std::uint32_t bytes = count * 4u;
     if (open_at_ != kNone) {
         std::uint8_t *at = buffer_.get() + open_at_ % capacity_;
@@ -145,17 +266,23 @@ void Ring::post_batch(Type type, const std::uint32_t *words, std::uint32_t count
         const std::uint64_t end = open_at_ + sizeof(Header) + align16(total);
         if (h.type == type && total <= kBatchBytes && open_at_ % capacity_ + sizeof(Header) + align16(total) <= capacity_ &&
             end - tail_.load(std::memory_order_acquire) <= capacity_) {
-            std::memcpy(at + sizeof h + h.bytes, words, bytes);
+            copy_in(at + sizeof h + h.bytes, words, bytes, stable);
             h.bytes = static_cast<std::uint32_t>(total);
             h.arg0 += count;
             std::memcpy(at, &h, sizeof h);
             open_end_ = end;
-            if (total >= kBatchBytes) publish();
+            wpos_ = end;
+            if (total >= kBatchBytes) {
+                if (copier_) seal();
+                else publish();
+            }
             return;
         }
-        publish();
+        if (copier_) seal();
+        else publish();
     }
-    put(type, count, 0, words, bytes, false, bytes < kBatchBytes);  // hold: the head stays unpublished
+    put(type, count, 0, words, bytes, false, bytes < kBatchBytes || copier_, stable);  // hold: the head stays unpublished
+    if (copier_ && bytes >= kBatchBytes) seal();
 }
 
 void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy) {
@@ -164,9 +291,9 @@ void Ring::post(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *d
 }
 
 // hold: the message opens a batch (post_batch), its head is not published.
-void Ring::put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy, bool hold) {
+void Ring::put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *data, std::uint32_t bytes, bool lazy, bool hold, bool stable) {
     const std::uint64_t need = sizeof(Header) + align16(bytes);
-    std::uint64_t head = head_.load(std::memory_order_relaxed);
+    std::uint64_t head = wpos_;  // equal to head_ unless a batch is open or sealed (copier)
     for (;;) {
         const std::uint64_t pos = head % capacity_;
         const std::uint64_t pad = pos + need > capacity_ ? capacity_ - pos : 0;
@@ -191,7 +318,8 @@ void Ring::put(Type type, std::uint32_t arg0, std::uint32_t arg1, const void *da
     std::uint8_t *at = buffer_.get() + head % capacity_;
     const Header h{type, bytes, arg0, arg1};
     std::memcpy(at, &h, sizeof h);
-    if (bytes) std::memcpy(at + sizeof h, data, bytes);
+    if (bytes) copy_in(at + sizeof h, data, bytes, stable);
+    wpos_ = head + need;
     if (hold) {
         open_at_ = head;
         open_end_ = head + need;

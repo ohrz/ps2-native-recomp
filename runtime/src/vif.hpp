@@ -19,6 +19,9 @@ void transfer(int unit, const std::uint8_t *data, std::uint32_t qwc);
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count);
 // The emulation thread collects the VIF1 words of a DMA in one message to the vector unit thread. This sends it.
 void publish();
+// True while a DMA of VIF1 runs (dmac.cpp, PublishVif1): the source data in the EE memory does not change until publish(), thus
+// the copy into the ring can run on the copy thread (PS2_VIF_COPY=1, gs::queue::Ring::start_copier).
+extern bool g_dma_stable;
 bool stalled(int unit);
 std::uint32_t read(int unit, std::uint32_t reg);
 void write(int unit, std::uint32_t reg, std::uint32_t value);

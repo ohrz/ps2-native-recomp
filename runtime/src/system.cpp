@@ -962,6 +962,7 @@ void close_graphics() { gs::close_backend(); }
 // PS2_VIF_THREAD=1: VIF1 (commands, UNPACK) runs on its own thread before the vector unit thread (not with VU1 in the FPGA).
 void start_vu_thread() {
     gs::queue::vu().start(32u << 20);
+    if (os::env("PS2_VIF_COPY") == "1") gs::queue::vu().start_copier();
     if (os::env("PS2_VIF_THREAD") == "1" && !vu1fpga::enabled()) gs::queue::vu2().start(32u << 20);
 }
 
