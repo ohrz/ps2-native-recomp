@@ -2,7 +2,7 @@
 // scripts/test_iop_aot.py makes a random IOP program, compiles its blocks with iop_aot.py and links them with this file. Each trial
 // runs the program from the same start state twice, with the interpreter alone and with the blocks, and compares the registers,
 // pc, npc, the budget and the memory. Trials use small budgets (a block that the budget does not cover), stores with a watch range
-// (the slow path) and a pending thread switch (the stop after a slow access).
+// (the slow path), a pending thread switch (the stop after a slow access) and a changed word of the code (a stale block).
 // Usage: ps2iopaottest IMAGE CODE_BASE CODE_WORDS DATA_BASE TRIALS SEED (prints "iop_aot: N trials, 0 failed").
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
@@ -74,8 +74,14 @@ int main(int argc, char **argv) {
         start.npc = start.pc + 4u;
         const std::int64_t budget = rng() % 4 ? 1 + rng() % 120 : 1 + rng() % 4000;
         const bool watch = rng() % 4 == 0, pending = watch && rng() % 2;
-        const Result a = run_once(start, budget, ram, false, watch, pending);
-        const Result b = run_once(start, budget, ram, true, watch, pending);
+        // a quarter of the trials change a word of the code: the blocks over it are stale, the interpreter runs them
+        std::vector<std::uint8_t> mem = ram;
+        if (rng() % 4 == 0) {
+            const std::uint32_t w = 0x24000000u | ((1u + rng() % 26u) << 16) | (rng() & 0xFFFFu);  // ADDIU rt, r0, imm
+            std::memcpy(mem.data() + code + 4u * (rng() % words), &w, 4);
+        }
+        const Result a = run_once(start, budget, mem, false, watch, pending);
+        const Result b = run_once(start, budget, mem, true, watch, pending);
         const bool regs = std::memcmp(a.c.r, b.c.r, sizeof a.c.r) == 0 && a.c.hi == b.c.hi && a.c.lo == b.c.lo;
         const bool flow = a.c.pc == b.c.pc && a.c.npc == b.c.npc && a.budget == b.budget;
         if (!regs || !flow || a.ram != b.ram) {

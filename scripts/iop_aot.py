@@ -206,7 +206,7 @@ class Gen:
 
         def slow_check(k, cur_expr):
             return (f'if (slow) [[unlikely]] {{ slow = false; if (switch_pending()) {{ e.budget -= {k}; '
-                    f'e.cur = {cur_expr}; e.nxt = e.cur + 4u; return true; }} }}')
+                    f'e.cur = {cur_expr}; e.nxt = e.cur + 4u; return kStop; }} }}')
 
         while True:
             w = self.word(pc)
@@ -214,7 +214,7 @@ class Gen:
             if k == 'stop' or n >= self.max_len:
                 if n == 0:
                     return None
-                lines.append(f'e.budget -= {n}; e.cur = 0x{pc:08X}u; e.nxt = 0x{u32(pc + 4):08X}u; return false;')
+                lines.append(f'e.budget -= {n}; e.cur = 0x{pc:08X}u; e.nxt = 0x{u32(pc + 4):08X}u; return kDone;')
                 break
             if k == 'plain':
                 lines.append(f'// {pc:08X} {w:08X}')
@@ -229,7 +229,7 @@ class Gen:
             if self.kind(d) != 'plain' or n + 2 > self.max_len:
                 if n == 0:
                     return None
-                lines.append(f'e.budget -= {n}; e.cur = 0x{pc:08X}u; e.nxt = 0x{u32(pc + 4):08X}u; return false;')
+                lines.append(f'e.budget -= {n}; e.cur = 0x{pc:08X}u; e.nxt = 0x{u32(pc + 4):08X}u; return kDone;')
                 break
             pre, cond, tgt = self.branch(w, pc)
             fall = f'0x{u32(pc + 8):08X}u'
@@ -243,10 +243,10 @@ class Gen:
             if self.is_mem(d):
                 lines.append(slow_check(n, after))
             if cond == 'true':
-                lines.append(f'e.budget -= {n}; e.cur = {tgt}; e.nxt = e.cur + 4u; return false;')
+                lines.append(f'e.budget -= {n}; e.cur = {tgt}; e.nxt = e.cur + 4u; return kDone;')
                 lines.append('}')
                 break
-            lines.append(f'if ({cond}) {{ e.budget -= {n}; e.cur = {tgt}; e.nxt = e.cur + 4u; return false; }}')
+            lines.append(f'if ({cond}) {{ e.budget -= {n}; e.cur = {tgt}; e.nxt = e.cur + 4u; return kDone; }}')
             lines.append('}')
             pc = u32(pc + 8)
         return lines, n
@@ -277,6 +277,8 @@ def main():
             break
         covered += n
         b = g.block(pc)
+        if b and ((pc & 0x1FFFFFFF) & (len(ram) - 1)) + 4 * b[1] > len(ram):
+            b = None   # the code check reads the words in one piece of RAM
         if b:
             blocks.append((pc, b[0], b[1]))
     blocks.sort()
@@ -294,9 +296,17 @@ def main():
         '',
     ]
     for pc, lines, n in blocks:
-        words = ', '.join(f'0x{g.word(u32(pc + 4 * i)):08X}u' for i in range(n))
-        out.append(f'const std::uint32_t w_{pc:08X}[] = {{{words}}};')
-        out.append(f'bool b_{pc:08X}(Regs &c, Exec &e) {{')
+        out.append(f'int b_{pc:08X}(Regs &c, Exec &e) {{')
+        # the code check: the words in memory against the words of the profile, 8 bytes at a time
+        base = (pc & 0x1FFFFFFF) & (len(ram) - 1)
+        terms = []
+        for i in range(0, n - 1, 2):
+            v = g.word(u32(pc + 4 * i)) | (g.word(u32(pc + 4 * i + 4)) << 32)
+            terms.append(f'(code64(m + {4 * i}) ^ 0x{v:016X}ull)')
+        if n % 2:
+            terms.append(f'(code32(m + {4 * (n - 1)}) ^ 0x{g.word(u32(pc + 4 * (n - 1))):08X}u)')
+        out.append(f'    const std::uint8_t *m = ps2::iop::g_ram + 0x{base:06X}u;')
+        out.append('    if (' + ' | '.join(terms) + ') return kStale;')
         out.append('    std::uint32_t *r = c.r;')
         out.append('    bool slow = false;')
         out.append('    (void)slow;')
@@ -307,7 +317,7 @@ def main():
         out.append('')
     out.append('const Block kBlocks[] = {')
     for pc, _, n in blocks:
-        out.append(f'    {{0x{pc:08X}u, {n}u, w_{pc:08X}, &b_{pc:08X}}},')
+        out.append(f'    {{0x{pc:08X}u, {n}u, &b_{pc:08X}}},')
     out.append('};')
     out.append('')
     out.append('}')

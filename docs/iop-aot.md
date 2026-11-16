@@ -10,7 +10,7 @@ The IOP interpreter (`runtime/src/iop/cpu.cpp`) needs about 40 host cycles for e
 - The interpreter runs a block only if all of these conditions are true:
   1. The entry is not a delay slot (`npc` is `pc + 4`).
   2. The budget is equal to or more than the length of the block.
-  3. The words in memory are equal to the words of the profile.
+  3. The words in memory are equal to the words of the profile. The block function compares them itself, 8 bytes at a time, before its first instruction. If they differ, it returns `kStale`, and the interpreter runs the instructions.
 - After a load or a store that reaches hardware, the block examines the thread switch, as the interpreter does. If a switch is pending, the block stops after this instruction.
 
 Thus a block executes the same instructions with the same budget as the interpreter. The IOP timing and the state of the machine do not change.
@@ -30,5 +30,5 @@ The file `iop_blocks.cpp` contains code of the game. Do not put it into the repo
 
 ## Tests
 
-- `python3 scripts/test_iop_aot.py <libps2runtime.a>` makes random IOP programs and compiles a block at each word. Each trial runs the program from the same start state with the interpreter and with the blocks. The trials use small budgets, stores with a watch range (`g_watch_hi`, the slow path), loads from the scratchpad and a pending thread switch. The test compares the registers, `pc`, `npc`, the budget and the memory. The runtime library must not contain WebGPU, for example a build with `-DPS2_WGPU_DIR=/nonexistent`.
+- `python3 scripts/test_iop_aot.py <libps2runtime.a>` makes random IOP programs and compiles a block at each word. Each trial runs the program from the same start state with the interpreter and with the blocks. The trials use small budgets, stores with a watch range (`g_watch_hi`, the slow path), loads from the scratchpad, a pending thread switch and a changed word of the code (a stale block). The test compares the registers, `pc`, `npc`, the budget and the memory. The runtime library must not contain WebGPU, for example a build with `-DPS2_WGPU_DIR=/nonexistent`.
 - A game run with and without `PS2_IOP_AOT_OFF=1` and `--save-state <frame>:<file>` gives two states. The two files must be equal.

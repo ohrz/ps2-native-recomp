@@ -54,14 +54,17 @@ void bad(Cpu &c, std::uint32_t pc, std::uint32_t w) {
     kernel::fault("unknown instruction");
 }
 
-// The compiled blocks (ps2/iop_aot.hpp), in a hash table with linear probing on pc.
-std::vector<const aot::Block *> g_block_table;
+// The compiled blocks (ps2/iop_aot.hpp), in a hash table with linear probing on pc. The slots hold pc, length and function
+// (no pointer to the Block): one cache line access for each lookup. pc kNoBlock marks an empty slot.
+constexpr std::uint32_t kNoBlock = 0xFFFFFFFFu;
+std::vector<aot::Block> g_block_table;
 std::uint32_t g_block_mask = 0;
 
 inline const aot::Block *find_block(std::uint32_t pc) {
     for (std::uint32_t i = (pc >> 2) & g_block_mask;; i = (i + 1) & g_block_mask) {
-        const aot::Block *b = g_block_table[i];
-        if (!b || b->pc == pc) return b;
+        const aot::Block &b = g_block_table[i];
+        if (b.pc == pc) return &b;
+        if (b.pc == kNoBlock) return nullptr;
     }
 }
 
@@ -79,12 +82,12 @@ namespace aot {
 void register_blocks(const Block *blocks, std::uint32_t count) {
     std::uint32_t size = 1024;
     while (size < count * 4u) size *= 2;
-    g_block_table.assign(size, nullptr);
+    g_block_table.assign(size, aot::Block{kNoBlock, 0, nullptr});
     g_block_mask = size - 1;
     for (std::uint32_t k = 0; k < count; ++k) {
         std::uint32_t i = (blocks[k].pc >> 2) & g_block_mask;
-        while (g_block_table[i]) i = (i + 1) & g_block_mask;
-        g_block_table[i] = &blocks[k];
+        while (g_block_table[i].pc != kNoBlock) i = (i + 1) & g_block_mask;
+        g_block_table[i] = blocks[k];
     }
     if (std::getenv("PS2_IOP_AOT_OFF")) g_block_table.clear();
     static bool told = false;
@@ -143,14 +146,16 @@ template <Mode M> void run(Cpu &c, std::int64_t &budget_ref) {
         if constexpr (M == kFast) {
             if (nxt == cur + 4u && !g_block_table.empty()) {
                 const aot::Block *b = find_block(cur);
-                if (b && budget >= b->len && std::memcmp(g_ram + (phys(cur) & (kRamSize - 1)), b->words, b->len * 4u) == 0) {
+                if (b && budget >= b->len) {
                     aot::Exec e{budget, cur, nxt};
-                    const bool stop = b->fn(c, e);
-                    budget = e.budget;
-                    cur = e.cur;
-                    nxt = e.nxt;
-                    if (stop) return;
-                    continue;
+                    const int result = b->fn(c, e);
+                    if (result != aot::kStale) {
+                        budget = e.budget;
+                        cur = e.cur;
+                        nxt = e.nxt;
+                        if (result == aot::kStop) return;
+                        continue;
+                    }
                 }
             }
         }

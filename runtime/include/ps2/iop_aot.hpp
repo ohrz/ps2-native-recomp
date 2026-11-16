@@ -37,15 +37,29 @@ struct Exec {
     std::uint32_t cur, nxt;
 };
 
-// Returns true when the run must stop: a load or store reached hardware and a thread switch is pending.
-using BlockFn = bool (*)(Regs &, Exec &);
+// A block function first compares the words in memory with the code of the profile. If they differ, it returns kStale and
+// changes nothing. Else it runs the block and returns kStop when the run must stop (a load or store reached hardware and a
+// thread switch is pending), or kDone.
+enum : int { kDone = 0, kStop = 1, kStale = 2 };
+using BlockFn = int (*)(Regs &, Exec &);
 
 struct Block {
     std::uint32_t pc;
-    std::uint32_t len;            // the words of the block, also the longest path in instructions
-    const std::uint32_t *words;   // the code of the profile, compared with the memory before each run of the block
+    std::uint32_t len;  // the words of the block, also the longest path in instructions
     BlockFn fn;
 };
+
+inline std::uint64_t code64(const std::uint8_t *p) {
+    std::uint64_t v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+inline std::uint32_t code32(const std::uint8_t *p) {
+    std::uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
 
 void register_blocks(const Block *blocks, std::uint32_t count);
 bool switch_pending();
