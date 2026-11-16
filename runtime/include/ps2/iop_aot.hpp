@@ -1,0 +1,84 @@
+#pragma once
+
+// IOP code compiled ahead of time (docs/iop-aot.md). scripts/iop_aot.py turns the hot blocks of a profile run (PS2_IOP_DUMP)
+// into C++ functions, one for each block entry. The interpreter (runtime/src/iop/cpu.cpp) runs such a function in place of the
+// instructions of the block when the words in memory are still the words of the profile, the budget covers the longest path of
+// the block and the entry is not a delay slot. Thus each block runs the same instructions with the same budget as the
+// interpreter, and the IOP timing stays the same.
+
+#include <cstdint>
+#include <cstring>
+
+namespace ps2::iop {
+
+extern std::uint8_t g_ram[];
+extern std::uint32_t g_watch_hi;
+
+std::uint8_t read8(std::uint32_t a);
+std::uint16_t read16(std::uint32_t a);
+std::uint32_t read32(std::uint32_t a);
+void write8(std::uint32_t a, std::uint8_t v);
+void write16(std::uint32_t a, std::uint16_t v);
+void write32(std::uint32_t a, std::uint32_t v);
+
+namespace aot {
+
+inline constexpr std::uint32_t kRamMask = (2u << 20) - 1u;
+
+// The first members of iop::Cpu.
+struct Regs {
+    std::uint32_t r[32];
+    std::uint32_t hi, lo;
+};
+
+// cur and nxt are pc and npc of the interpreter. budget counts down by one for each instruction.
+struct Exec {
+    std::int64_t budget;
+    std::uint32_t cur, nxt;
+};
+
+// Returns true when the run must stop: a load or store reached hardware and a thread switch is pending.
+using BlockFn = bool (*)(Regs &, Exec &);
+
+struct Block {
+    std::uint32_t pc;
+    std::uint32_t len;            // the words of the block, also the longest path in instructions
+    const std::uint32_t *words;   // the code of the profile, compared with the memory before each run of the block
+    BlockFn fn;
+};
+
+void register_blocks(const Block *blocks, std::uint32_t count);
+bool switch_pending();
+// PS2_IOP_DUMP: write the IOP memory and the counts of the block entries (host/main.cpp calls it before the exit).
+void write_dump();
+
+// Loads and stores of the interpreter and of the compiled blocks. RAM (and its mirrors below 8 MiB) is accessed here. Other
+// addresses go to read32 and the other functions of hw.cpp and set slow: a hardware access can wake a thread.
+template <typename T> inline T load(std::uint32_t a, bool &slow) {
+    const std::uint32_t p = a & 0x1FFFFFFFu;
+    if (p < 0x00800000u) [[likely]] {
+        T v;
+        std::memcpy(&v, g_ram + (p & kRamMask), sizeof(T));
+        return v;
+    }
+    slow = true;
+    if constexpr (sizeof(T) == 1) return read8(a);
+    else if constexpr (sizeof(T) == 2) return read16(a);
+    else return read32(a);
+}
+
+template <typename T> inline void store(std::uint32_t a, T v, bool &slow) {
+    const std::uint32_t p = a & 0x1FFFFFFFu;
+    if (p < 0x00800000u && !g_watch_hi) [[likely]] {
+        std::memcpy(g_ram + (p & kRamMask), &v, sizeof(T));
+        return;
+    }
+    slow = true;
+    if constexpr (sizeof(T) == 1) write8(a, v);
+    else if constexpr (sizeof(T) == 2) write16(a, v);
+    else write32(a, v);
+}
+
+}
+
+}

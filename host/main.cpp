@@ -2,6 +2,7 @@
 #include "ps2/os.hpp"
 #include "ps2/system.hpp"
 #include "ps2/vu.hpp"
+#include "ps2/iop_aot.hpp"
 #include "ps2/ee_live.hpp"
 #include "ps2/vu_live.hpp"
 
@@ -61,6 +62,7 @@
 
 void register_generated_code();
 void register_generated_vu();
+void register_generated_iop();
 
 // Profile runtime of clang (only in a PGO build): weak, thus a usual build has no reference to it.
 extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
@@ -800,6 +802,7 @@ static int run_threads_headless(const std::function<int()> &emulate) {
     std::fflush(nullptr);
     // A build with -fprofile-instr-generate (PGO) writes its profile at exit, but std::_Exit runs no exit handlers.
     if (__llvm_profile_write_file) __llvm_profile_write_file();
+    ps2::iop::aot::write_dump();
     std::_Exit(result);
 }
 
@@ -1008,6 +1011,7 @@ int main(int argc, char **argv) {
     }
     register_generated_code();
     register_generated_vu();
+    register_generated_iop();
     // Main processor code the build does not know (code a game copies into a window while it runs) is translated and compiled on the
     // spot, the game waiting (docs/ee-live.md). On in a window, off in headless runs unless PS2_EE_LIVE asks (a headless run is how
     // port.sh explores, and it wants the stop): PS2_EE_LIVE=1 (or a folder for the compiled libraries), PS2_EE_LIVE=0 switches it off.

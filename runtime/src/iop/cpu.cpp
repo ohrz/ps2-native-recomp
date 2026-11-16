@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 namespace ps2::iop {
@@ -45,36 +46,70 @@ void probe(const Cpu &c, std::uint32_t pc) {
     }
 }
 
-// Loads and stores of the interpreter. RAM (and its mirrors below 8 MiB) is accessed here. Other addresses go to read32 and
-// the other functions of hw.cpp and set slow: a hardware access can wake a thread, then execute checks switch_pending.
-template <typename T> inline T load(std::uint32_t a, bool &slow) {
-    const std::uint32_t p = phys(a);
-    if (p < 0x00800000u) [[likely]] {
-        T v;
-        std::memcpy(&v, g_ram + (p & (kRamSize - 1)), sizeof(T));
-        return v;
-    }
-    slow = true;
-    if constexpr (sizeof(T) == 1) return read8(a);
-    else if constexpr (sizeof(T) == 2) return read16(a);
-    else return read32(a);
-}
-
-template <typename T> inline void store(std::uint32_t a, T v, bool &slow) {
-    const std::uint32_t p = phys(a);
-    if (p < 0x00800000u && !g_watch_hi) [[likely]] {
-        std::memcpy(g_ram + (p & (kRamSize - 1)), &v, sizeof(T));
-        return;
-    }
-    slow = true;
-    if constexpr (sizeof(T) == 1) write8(a, v);
-    else if constexpr (sizeof(T) == 2) write16(a, v);
-    else write32(a, v);
-}
+using aot::load;
+using aot::store;
 
 void bad(Cpu &c, std::uint32_t pc, std::uint32_t w) {
     std::fprintf(stderr, "[iop] unknown instruction %08X at 0x%08X (ra 0x%08X)\n", w, pc, c.r[31]);
     kernel::fault("unknown instruction");
+}
+
+// The compiled blocks (ps2/iop_aot.hpp), in a hash table with linear probing on pc.
+std::vector<const aot::Block *> g_block_table;
+std::uint32_t g_block_mask = 0;
+
+inline const aot::Block *find_block(std::uint32_t pc) {
+    for (std::uint32_t i = (pc >> 2) & g_block_mask;; i = (i + 1) & g_block_mask) {
+        const aot::Block *b = g_block_table[i];
+        if (!b || b->pc == pc) return b;
+    }
+}
+
+// PS2_IOP_DUMP: the counts of the block entries (the first instruction of a run, the instruction after a delay slot and the
+// instruction after a syscall, an HLE call, a COP0 instruction or a break).
+const char *g_dump_path = nullptr;
+std::unordered_map<std::uint32_t, std::uint64_t> g_entry_counts;
+
+enum Mode { kFast, kProbing, kCounting };
+
+}
+
+namespace aot {
+
+void register_blocks(const Block *blocks, std::uint32_t count) {
+    std::uint32_t size = 1024;
+    while (size < count * 4u) size *= 2;
+    g_block_table.assign(size, nullptr);
+    g_block_mask = size - 1;
+    for (std::uint32_t k = 0; k < count; ++k) {
+        std::uint32_t i = (blocks[k].pc >> 2) & g_block_mask;
+        while (g_block_table[i]) i = (i + 1) & g_block_mask;
+        g_block_table[i] = &blocks[k];
+    }
+    if (std::getenv("PS2_IOP_AOT_OFF")) g_block_table.clear();
+    static bool told = false;
+    if (!told && count) std::fprintf(stderr, "[iop] %u compiled blocks%s\n", count, g_block_table.empty() ? " (off)" : "");
+    told = told || count;
+}
+
+bool switch_pending() { return kernel::switch_pending(); }
+
+void write_dump() {
+    if (!g_dump_path) return;
+    std::FILE *f = std::fopen(g_dump_path, "wb");
+    if (!f) {
+        std::fprintf(stderr, "[iop] cannot write %s\n", g_dump_path);
+        return;
+    }
+    const std::uint32_t head[3] = {0x44504F49u, kRamSize, static_cast<std::uint32_t>(g_entry_counts.size())};
+    std::fwrite(head, sizeof head, 1, f);
+    std::fwrite(g_ram, 1, kRamSize, f);
+    for (const auto &[pc, n] : g_entry_counts) {
+        const std::uint64_t rec[2] = {pc, n};
+        std::fwrite(rec, sizeof rec, 1, f);
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "[iop] dump %s: %zu block entries\n", g_dump_path, g_entry_counts.size());
 }
 
 }
@@ -88,7 +123,8 @@ std::uint32_t fetch(std::uint32_t pc) {
 // The thread switch state (kernel::switch_pending) changes only in a syscall, an HLE call, a COP0 write or an access to
 // hardware. Thus run checks it only after these instructions. The budget, pc and npc stay in registers: c.pc and c.npc
 // are written before a call that can read or change them and at the return (K180).
-template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
+// kFast runs a compiled block (ps2/iop_aot.hpp) where one starts, if the budget covers it and the entry is not a delay slot.
+template <Mode M> void run(Cpu &c, std::int64_t &budget_ref) {
     std::int64_t budget = budget_ref;
     std::uint32_t cur = c.pc, nxt = c.npc;
     struct WriteBack {
@@ -102,11 +138,31 @@ template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
         }
     } write_back{c, budget_ref, budget, cur, nxt};
     bool slow = false;
-    while (budget-- > 0) {
+    [[maybe_unused]] bool entry = true;
+    for (;;) {
+        if constexpr (M == kFast) {
+            if (nxt == cur + 4u && !g_block_table.empty()) {
+                const aot::Block *b = find_block(cur);
+                if (b && budget >= b->len && std::memcmp(g_ram + (phys(cur) & (kRamSize - 1)), b->words, b->len * 4u) == 0) {
+                    aot::Exec e{budget, cur, nxt};
+                    const bool stop = b->fn(c, e);
+                    budget = e.budget;
+                    cur = e.cur;
+                    nxt = e.nxt;
+                    if (stop) return;
+                    continue;
+                }
+            }
+        }
+        if (budget-- <= 0) break;
         const std::uint32_t pc = cur;
-        if constexpr (Probing) {
+        if constexpr (M == kProbing) {
             const std::uint32_t a = pc & (kRamSize - 1);
             if (g_probes[a >> 5] & (1u << ((a >> 2) & 7u))) probe(c, pc);
+        }
+        if constexpr (M == kCounting) {
+            if (entry) ++g_entry_counts[pc];
+            entry = nxt != pc + 4u;
         }
         const std::uint32_t w = fetch(pc);
         cur = nxt;
@@ -131,9 +187,11 @@ template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
                 cur = c.pc;
                 nxt = c.npc;
                 slow = true;
+                if constexpr (M == kCounting) entry = true;
                 break;
             case 0x0D:
                 std::fprintf(stderr, "[iop] break at 0x%08X\n", pc);
+                if constexpr (M == kCounting) entry = true;
                 break;
             case 0x0F: break;
             case 0x10: r[rd] = c.hi; break;
@@ -196,6 +254,7 @@ template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
         case 0x0F: r[rt] = w << 16; break;
         case 0x10:
             slow = true;
+            if constexpr (M == kCounting) entry = true;
             if (rs == 0) r[rt] = rd == 12 ? c.status : rd == 13 ? c.cause : rd == 14 ? c.epc : rd == 15 ? 0x1Fu : 0u;
             else if (rs == 4) {
                 if (rd == 12) kernel::set_status(c, r[rt]);
@@ -246,6 +305,7 @@ template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
             cur = c.pc;
             nxt = c.npc;
             r[0] = 0;
+            if constexpr (M == kCounting) entry = true;
             if (kernel::switch_pending()) return;
             continue;
         default:
@@ -262,8 +322,13 @@ template <bool Probing> void run(Cpu &c, std::int64_t &budget_ref) {
 
 void execute(Cpu &c, std::int64_t &budget) {
     static const bool probing = load_probes();
-    if (probing) run<true>(c, budget);
-    else run<false>(c, budget);
+    static const bool counting = (g_dump_path = std::getenv("PS2_IOP_DUMP")) != nullptr;
+    if (probing) run<kProbing>(c, budget);
+    else if (counting) run<kCounting>(c, budget);
+    else run<kFast>(c, budget);
 }
 
 }
+
+// A game build with compiled IOP blocks (scripts/iop_aot.py) has its own register_generated_iop.
+__attribute__((weak)) void register_generated_iop() {}

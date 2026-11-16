@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2/iop_aot.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -20,9 +22,8 @@ inline constexpr std::uint32_t kHleOpcode = 0x3Fu;
 
 extern std::uint8_t g_ram[];
 
-struct Cpu {
-    std::uint32_t r[32];
-    std::uint32_t hi, lo;
+// r, hi and lo are in aot::Regs (ps2/iop_aot.hpp): the compiled blocks of the IOP code use them.
+struct Cpu : aot::Regs {
     std::uint32_t pc, npc;
     std::uint32_t status, cause, epc;
 };
