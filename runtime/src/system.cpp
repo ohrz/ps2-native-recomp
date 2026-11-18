@@ -516,20 +516,21 @@ void ee_scale_feedback(double slack_ms) {
     static double sum = 0;
     static int n = 0;
     static int shown = 1;
+    constexpr int kWindow = 10;  // vsyncs: a short window finds a new scene before the sound runs short
     sum += slack_ms;
-    if (++n < 30) return;
+    if (++n < kWindow) return;
     const double mean = sum / n;
     sum = 0;
     n = 0;
     double s = g_scale_target.load(std::memory_order_relaxed) / 256.0;
-    if (mean < -10.0) s *= 1.4;  // far behind (a new scene, the start): a large step
+    if (mean < -5.0) s *= 1.5;  // far behind (a new scene, the start): a large step
     else if (mean < 1.5) s *= 1.15;  // fast up: a late emulation stretches the sound
-    else if (mean > 5.0) s /= 1.03;  // slow down: the work of a scene changes
+    else if (mean > 6.0) s /= 1.02;  // slow down (about 6 % each second): the work of a scene changes
     s = std::clamp(s, 1.0, g_scale_max / 256.0);
     g_scale_target.store(static_cast<std::int64_t>(s * 256.0 + 0.5), std::memory_order_relaxed);
     if (static_cast<int>(s) != shown) {
         shown = static_cast<int>(s);
-        std::fprintf(stderr, "[ee] auto scale %.2f (mean slack of 30 vsyncs %.2f ms)\n", s, mean);
+        std::fprintf(stderr, "[ee] auto scale %.2f (mean slack of 10 vsyncs %.2f ms)\n", s, mean);
     }
 }
 

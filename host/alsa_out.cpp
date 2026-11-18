@@ -12,6 +12,7 @@
 // ----------------------------------------------------------------------------------
 #include "alsa_out.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +68,17 @@ OutConfig config_from_env() {
     if (const char *limit = std::getenv("PS2_AUDIO_STRETCH_MAX")) {
         const double ratio = std::atof(limit);
         if (ratio >= 1.5 && ratio <= 20.0) config.pipe.max_ratio = ratio;
+    }
+    // PS2_AUDIO_BUFFER_MS=N (40..1000): the waiting sound that the pipe steers to (default 60 ms). A larger value
+    // fills the gaps of an emulation that is late for some vsyncs and then catches up (PS2_GS_FPGA_PACE=timer).
+    if (const char *buffer = std::getenv("PS2_AUDIO_BUFFER_MS")) {
+        const double ms = std::atof(buffer);
+        if (ms >= 40.0 && ms <= 1000.0) {
+            config.pipe.target_ms = ms;
+            config.pipe.pace_ms = ms + 20.0;
+            config.pipe.pace_stretch_ms = std::max(config.pipe.pace_stretch_ms, ms + 60.0);
+            config.pipe.restart_ms = ms * 0.8;
+        }
     }
     const char *pace = std::getenv("PS2_AUDIO_PACE");
     config.pace = pace && std::string(pace) == "1";
