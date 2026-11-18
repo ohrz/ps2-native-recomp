@@ -42,8 +42,11 @@
 //                                           720x576@50, NTSC 640x480@60). The mode follows the
 //                                           PAL bit of the vsync: a change opens the display again.
 //                                           720p gives no picture on this HDMI design (K67)
-//               PS2_GS_FPGA_PACE=none|vsync|timer  wait at each vsync (default none). The live
-//                                           display paces with the flip wait, PACE has no effect
+//               PS2_GS_FPGA_PACE=none|vsync|timer  wait at each vsync (default none). Without PACE the live
+//                                           display paces with the flip wait only. A game that skips frames
+//                                           (PS2_EE_SCALE) sends few flips: then PACE=vsync keeps the emulation
+//                                           at the vsync rate of the HDMI output. PACE=timer also catches up a
+//                                           lag of up to 6 vsyncs: the mean time of a vsync must be below the period
 //               PS2_GS_FPGA_COMPARE=N       fpga-mirror: compare the GS memory every N frames
 //               PS2_GS_FPGA_ASYNC=1         the vsync does not wait for the GS (fpga-recomp K173). A LABEL write
 //                                           with a fence number goes into the stream. The present thread
@@ -1028,7 +1031,10 @@ void Fpga::pace(const Vsync &v) {
     if (pace_ == "timer") {
         const auto period = v.pal ? std::chrono::nanoseconds(20000000) : std::chrono::nanoseconds(16683333);
         const auto now = std::chrono::steady_clock::now();
-        if (!timer_on_ || now - next_frame_ > period) next_frame_ = now, timer_on_ = true;
+        // A late vsync does not wait. The emulation catches up a lag of up to kCatchUp periods (the work of a vsync
+        // changes, M12 of fpga-recomp), a longer lag starts the clock again.
+        constexpr int kCatchUp = 6;
+        if (!timer_on_ || now - next_frame_ > kCatchUp * period) next_frame_ = now, timer_on_ = true;
         next_frame_ += period;
         std::this_thread::sleep_until(next_frame_);
     }
@@ -1064,7 +1070,7 @@ void Fpga::vsync(const Vsync &v) {
     tp[0] = clk::now();
     apply_pending_upload();
     if (!held_.empty()) std::fprintf(stderr, "[gs-fpga] vsync %llu: %zu chunks still wait for an open tag\n", static_cast<unsigned long long>(v.frame), held_.size());
-    if (!live_) pace(v);  // live: the flip wait before START is the pace
+    if (!live_ || !pace_.empty()) pace(v);  // live: the flip wait before START is the pace, PACE adds to it
     tp[1] = clk::now();
     present(v, true, tp);
     if (failed_) return;
@@ -1088,7 +1094,7 @@ void Fpga::vsync_async(const Vsync &v) {
     const clk::time_point t0 = clk::now();
     apply_pending_upload();
     if (!held_.empty()) std::fprintf(stderr, "[gs-fpga] vsync %llu: %zu chunks still wait for an open tag\n", static_cast<unsigned long long>(v.frame), held_.size());
-    if (!live_) pace(v);  // live: the flip wait of the present thread paces through kMaxJobs
+    if (!live_ || !pace_.empty()) pace(v);  // live: the flip wait of the present thread paces through kMaxJobs, PACE adds to it
     const clk::time_point t1 = clk::now();
     const std::uint32_t seq = ++fence_seq_ & kFenceMask;
     std::uint8_t q[2 * kQw];
