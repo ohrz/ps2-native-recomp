@@ -483,7 +483,23 @@ void load_context(Cpu &c, const ThreadContext &t) {
     c.fcr31 = t.fcr31;
 }
 
-std::uint64_t now() { return g_base + static_cast<std::uint64_t>(g_given - g_cpu.budget); }
+std::int64_t ee_scale256() {
+    static const std::int64_t value = [] {
+        const std::string text = os::env("PS2_EE_SCALE");
+        const double scale = text.empty() ? 1.0 : std::atof(text.c_str());
+        if (!(scale > 0.0) || scale > 64.0) return std::int64_t{256};
+        if (scale != 1.0) std::fprintf(stderr, "[ee] PS2_EE_SCALE=%.3f: each EE instruction costs %.3f EE cycles\n", scale, scale);
+        return std::max<std::int64_t>(1, static_cast<std::int64_t>(scale * 256.0 + 0.5));
+    }();
+    return value;
+}
+
+// The budget counts down in units of ee_scale256() / 256 EE cycles.
+std::uint64_t now() {
+    const std::int64_t used = g_given - g_cpu.budget;
+    if (ee_scale256() == 256) return g_base + static_cast<std::uint64_t>(used);
+    return g_base + static_cast<std::uint64_t>(used * ee_scale256() / 256);
+}
 
 std::uint64_t rtc_seconds() {
     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
@@ -494,8 +510,10 @@ std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 62
 
 void set_budget(Cpu &c, std::int64_t cycles) {
     g_base = now();
-    g_given = cycles;
-    c.budget = static_cast<std::int32_t>(cycles);
+    const std::int64_t s = ee_scale256();
+    const std::int64_t units = s == 256 ? cycles : std::max<std::int64_t>(1, (cycles * 256 + s - 1) / s);
+    g_given = units;
+    c.budget = static_cast<std::int32_t>(units);
 }
 
 void schedule(int event, std::uint64_t at, std::function<void()> action) {
@@ -575,8 +593,18 @@ void machine_state(state::Stream &s) {
     s.pod(g_cpu);
     s.bytes(g_ram, kRamSize);
     s.bytes(g_spr, kScratchpadSize);
+    // g_base and g_given are written in the form g_given = budget (the time is g_base), thus a state of one PS2_EE_SCALE
+    // loads with another one. The values of the older states have the scale 1: the same conversion gives the same time.
+    if (!s.loading()) {
+        g_base = now();
+        g_given = g_cpu.budget;
+    }
     s.pod(g_base);
     s.pod(g_given);
+    if (s.loading()) {
+        g_base += static_cast<std::uint64_t>(g_given - g_cpu.budget);
+        g_given = g_cpu.budget;
+    }
     s.pod(g_frames);
     s.pod(g_iop_synced);
     const bool forced_rate = g_options.rate_forced, forced_pal = g_options.pal;

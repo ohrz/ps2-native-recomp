@@ -100,6 +100,10 @@ void save_context(const Cpu &c, ThreadContext &t);
 void load_context(Cpu &c, const ThreadContext &t);
 
 std::uint64_t now();
+// PS2_EE_SCALE=S (S > 0, default 1): each budget unit of the generated code costs S EE cycles, thus a slower EE (as the EE
+// cycle rate of other emulators). A game that misses vsyncs can then draw fewer pictures in the same game time. The value
+// is S * 256, rounded. 256 is the normal EE.
+std::int64_t ee_scale256();
 bool frame_capture_requested(std::uint64_t frame);
 std::uint64_t rtc_seconds();  // the clock the game reads, in seconds since 1970 (UTC), see Options::rtc_epoch
 std::uint64_t hblank_cycles();

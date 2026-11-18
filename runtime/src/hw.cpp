@@ -262,12 +262,16 @@ void spin_watch(std::uint32_t value) {
         return;
     }
     if (w.streak < kSpinAfter + 2) return;  // three reads in a row looked the same
-    const std::int64_t left = g_cpu.budget;
+    // The budget has units of ee_scale256() / 256 EE cycles (PS2_EE_SCALE), delta has EE cycles.
+    const std::int64_t scale = ee_scale256();
+    const std::int64_t left = scale == 256 ? g_cpu.budget : g_cpu.budget * scale / 256;
     const std::uint64_t step = 4u * delta;
     if (delta == 0 || left <= static_cast<std::int64_t>(step) + 1) return;
     const std::int64_t skip = static_cast<std::int64_t>(static_cast<std::uint64_t>(left - 1) / step * step);
-    g_cpu.budget = static_cast<std::int32_t>(left - skip);
-    w.skipped += static_cast<std::uint64_t>(skip);
+    const std::int64_t skip_units = scale == 256 ? skip : skip * 256 / scale;
+    if (skip_units <= 0) return;
+    g_cpu.budget = static_cast<std::int32_t>(g_cpu.budget - skip_units);
+    w.skipped += static_cast<std::uint64_t>(scale == 256 ? skip : skip_units * scale / 256);
     w.at = now();
     w.streak = 0;
 }
