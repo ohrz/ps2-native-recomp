@@ -339,6 +339,7 @@ void report_load() {
 
 void vblank() {
     ++g_frames;
+    note_emulation_cpu();
     // Offline EE cache preparation: capture only explicitly requested frames.
     // Disabled for normal runs; the filenames retain the frame and address so
     // a headless preparer can associate each image with the scripted input.
@@ -508,6 +509,20 @@ std::int64_t g_scale_max = 256;  // > 256: PS2_EE_SCALE=auto[:MAX], ee_scale_fee
 
 std::int64_t ee_scale256() { return g_scale_slice; }
 
+namespace {
+// CPU time of the emulation thread, written at each vsync for the auto scale (0: not known on this system)
+std::atomic<std::int64_t> g_emu_cpu_ns{0};
+}  // namespace
+
+void note_emulation_cpu() {
+    if (g_scale_max <= 256) return;
+#if defined(__unix__)
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        g_emu_cpu_ns.store(static_cast<std::int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec, std::memory_order_relaxed);
+#endif
+}
+
 bool ee_scale_auto() { return g_scale_max > 256; }
 
 // Called once for each paced vsync (any thread). slack_ms > 0: the vsync was early by this time, < 0: late.
@@ -516,21 +531,35 @@ void ee_scale_feedback(double slack_ms) {
     static double sum = 0;
     static int n = 0;
     static int shown = 1;
+    static std::chrono::steady_clock::time_point t_start{};
+    static std::int64_t cpu_start = 0;
     constexpr int kWindow = 10;  // vsyncs: a short window finds a new scene before the sound runs short
+    if (n == 0) {
+        t_start = std::chrono::steady_clock::now();
+        cpu_start = g_emu_cpu_ns.load(std::memory_order_relaxed);
+    }
     sum += slack_ms;
     if (++n < kWindow) return;
     const double mean = sum / n;
+    // busy: the part of the wall time that the emulation thread computes (only in the log). It does not tell a cutscene
+    // (no compensation of the scale) from the menu (compensation): in both the emulation waits for the GS (K225).
+    const double wall_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t_start).count();
+    const std::int64_t cpu_now = g_emu_cpu_ns.load(std::memory_order_relaxed);
+    const double busy = cpu_start > 0 && wall_ns > 0 ? static_cast<double>(cpu_now - cpu_start) / wall_ns : 1.0;
     sum = 0;
     n = 0;
     double s = g_scale_target.load(std::memory_order_relaxed) / 256.0;
     if (mean < -5.0) s *= 1.5;  // far behind (a new scene, the start): a large step
     else if (mean < 1.5) s *= 1.15;  // fast up: a late emulation stretches the sound
-    else if (mean > 6.0) s /= 1.02;  // slow down (about 6 % each second): the work of a scene changes
+    else if (mean > 12.0) s /= 1.3;  // much slack (a load, a black screen): a high scale only makes the game slower
+    else if (mean > 6.0) s /= 1.03;  // slow down: the work of a scene changes
     s = std::clamp(s, 1.0, g_scale_max / 256.0);
     g_scale_target.store(static_cast<std::int64_t>(s * 256.0 + 0.5), std::memory_order_relaxed);
     if (static_cast<int>(s) != shown) {
         shown = static_cast<int>(s);
-        std::fprintf(stderr, "[ee] auto scale %.2f (mean slack of 10 vsyncs %.2f ms)\n", s, mean);
+        std::fprintf(stderr, "[ee] auto scale %.2f (mean slack of 10 vsyncs %.2f ms, busy %.2f, vsync %llu, t %.1f)\n", s, mean, busy,
+                     static_cast<unsigned long long>(g_frames),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 }
 

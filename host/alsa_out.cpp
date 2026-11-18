@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 namespace ps2alsa {
@@ -89,7 +90,15 @@ Out::~Out() { stop(); }
 
 bool Out::start(const OutConfig &config) {
     stop();
-    if (!pcm_.open(config.device, config.rate, 2, config.latency_us)) {
+    // The HDMI sound of the ZCU106 can refuse the parameters for some time (Input/output error) after a sink was connected or
+    // after the program before it closed the device. Try again for up to 5 s.
+    bool opened = false;
+    for (int attempt = 0; attempt < 10 && !opened; ++attempt) {
+        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        opened = pcm_.open(config.device, config.rate, 2, config.latency_us);
+        if (!opened && attempt == 0) std::fprintf(stderr, "[audio] %s, the device is tried again for 5 s\n", pcm_.error().c_str());
+    }
+    if (!opened) {
         error_ = pcm_.error();
         return false;
     }
@@ -116,7 +125,24 @@ bool Out::start(const OutConfig &config, Writer writer) {
 
 void Out::device_loop() {
     std::vector<std::int16_t> block(config_.period * 2);
+    // PS2_AUDIO_LOG=1: each second a line with the changes of the pipe statistics (steady clock in seconds), to find the
+    // time of a gap or a stretch.
+    const char *log_env = std::getenv("PS2_AUDIO_LOG");
+    const bool log = log_env && std::string(log_env) == "1";
+    ps2sound::PipeStats last{};
+    double next_log = seconds() + 1.0;
     while (run_.load(std::memory_order_relaxed)) {
+        if (log && seconds() >= next_log) {
+            next_log += 1.0;
+            const ps2sound::PipeStats s = pipe_->stats();
+            const double rate = config_.rate;
+            if (s.stretched != last.stretched || s.silence != last.silence || s.dry != last.dry || s.dropped != last.dropped)
+                std::fprintf(stderr, "[audio-log] t %.1f: pushed %.3f, stretched %.3f, silence %.3f, dry %llu, dropped %.3f s\n",
+                             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                             (s.pushed - last.pushed) / rate, (s.stretched - last.stretched) / rate, (s.silence - last.silence) / rate,
+                             static_cast<unsigned long long>(s.dry - last.dry), (s.dropped - last.dropped) / rate);
+            last = s;
+        }
         pipe_->render(block.data(), config_.period, seconds());
         if (!writer_(block.data(), config_.period, run_)) {
             std::fprintf(stderr, "[audio] ALSA write failed, the sound stops: %s\n", pcm_.error().c_str());

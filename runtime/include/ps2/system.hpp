@@ -106,9 +106,12 @@ std::uint64_t now();
 std::int64_t ee_scale256();
 // PS2_EE_SCALE=auto[:MAX] (default MAX 16): the pace of the display gives the time that a vsync was early (> 0) or
 // late (< 0). Each 10 vsyncs the scale goes up by 50 % when the mean is below -5 ms, by 15 %
-// when it is below 1.5 ms, and down by 2 % when it is above 6 ms.
+// when it is below 1.5 ms. It goes down by 23 % when the mean is above 12 ms, by 3 % when it is above 6 ms.
 bool ee_scale_auto();
 void ee_scale_feedback(double slack_ms);
+// The emulation thread gives its CPU time at each vsync. The log of the auto scale shows the part of the wall time that
+// the emulation thread computes ("busy").
+void note_emulation_cpu();
 bool frame_capture_requested(std::uint64_t frame);
 std::uint64_t rtc_seconds();  // the clock the game reads, in seconds since 1970 (UTC), see Options::rtc_epoch
 std::uint64_t hblank_cycles();
