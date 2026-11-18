@@ -66,6 +66,7 @@
 // ----------------------------------------------------------------------------------
 //  Copyright (c) 2026 by OHRZ
 // ----------------------------------------------------------------------------------
+#include "ps2/system.hpp"
 #include "dump.hpp"
 #include "gs.hpp"
 #include "tap.hpp"
@@ -1034,8 +1035,11 @@ void Fpga::pace(const Vsync &v) {
         // A late vsync does not wait. The emulation catches up a lag of up to kCatchUp periods (the work of a vsync
         // changes, M12 of fpga-recomp), a longer lag starts the clock again.
         constexpr int kCatchUp = 6;
-        if (!timer_on_ || now - next_frame_ > kCatchUp * period) next_frame_ = now, timer_on_ = true;
+        const bool restart = timer_on_ && now - next_frame_ > kCatchUp * period;  // too late: report a late vsync
+        if (!timer_on_ || restart) next_frame_ = now, timer_on_ = true;
         next_frame_ += period;
+        ps2::ee_scale_feedback(restart ? -std::chrono::duration<double, std::milli>(period).count()
+                                       : std::chrono::duration<double, std::milli>(next_frame_ - now).count());
         std::this_thread::sleep_until(next_frame_);
     }
 }

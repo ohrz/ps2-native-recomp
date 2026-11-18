@@ -104,6 +104,11 @@ std::uint64_t now();
 // cycle rate of other emulators). A game that misses vsyncs can then draw fewer pictures in the same game time. The value
 // is S * 256, rounded. 256 is the normal EE.
 std::int64_t ee_scale256();
+// PS2_EE_SCALE=auto[:MAX] (default MAX 16): the pace of the display gives the time that a vsync was early (> 0) or
+// late (< 0). Each 30 vsyncs the scale goes up by 40 % when the mean is below -10 ms, by 15 %
+// when it is below 1.5 ms, and down by 3 % when it is above 5 ms.
+bool ee_scale_auto();
+void ee_scale_feedback(double slack_ms);
 bool frame_capture_requested(std::uint64_t frame);
 std::uint64_t rtc_seconds();  // the clock the game reads, in seconds since 1970 (UTC), see Options::rtc_epoch
 std::uint64_t hblank_cycles();

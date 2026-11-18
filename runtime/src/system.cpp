@@ -483,15 +483,54 @@ void load_context(Cpu &c, const ThreadContext &t) {
     c.fcr31 = t.fcr31;
 }
 
-std::int64_t ee_scale256() {
-    static const std::int64_t value = [] {
-        const std::string text = os::env("PS2_EE_SCALE");
-        const double scale = text.empty() ? 1.0 : std::atof(text.c_str());
-        if (!(scale > 0.0) || scale > 64.0) return std::int64_t{256};
-        if (scale != 1.0) std::fprintf(stderr, "[ee] PS2_EE_SCALE=%.3f: each EE instruction costs %.3f EE cycles\n", scale, scale);
-        return std::max<std::int64_t>(1, static_cast<std::int64_t>(scale * 256.0 + 0.5));
-    }();
-    return value;
+namespace {
+// PS2_EE_SCALE: the scale for the next budget (S * 256), and the scale of the budget that runs now. A new target
+// applies only at set_budget(), thus now() does not jump.
+std::atomic<std::int64_t> g_scale_target{256};
+std::int64_t g_scale_slice = 256;
+std::int64_t g_scale_max = 256;  // > 256: PS2_EE_SCALE=auto[:MAX], ee_scale_feedback() changes the target
+[[maybe_unused]] const bool g_scale_init = [] {
+    const std::string text = os::env("PS2_EE_SCALE");
+    if (text.rfind("auto", 0) == 0) {
+        const double max = text.size() > 5 && text[4] == ':' ? std::atof(text.c_str() + 5) : 16.0;
+        g_scale_max = static_cast<std::int64_t>(std::clamp(max, 1.0, 64.0) * 256.0 + 0.5);
+        std::fprintf(stderr, "[ee] PS2_EE_SCALE=auto: the scale follows the pace, 1 to %.2f\n", g_scale_max / 256.0);
+        return true;
+    }
+    const double scale = text.empty() ? 1.0 : std::atof(text.c_str());
+    if (!(scale > 0.0) || scale > 64.0) return true;
+    if (scale != 1.0) std::fprintf(stderr, "[ee] PS2_EE_SCALE=%.3f: each EE instruction costs %.3f EE cycles\n", scale, scale);
+    g_scale_target = std::max<std::int64_t>(1, static_cast<std::int64_t>(scale * 256.0 + 0.5));
+    g_scale_slice = g_scale_target;
+    return true;
+}();
+}  // namespace
+
+std::int64_t ee_scale256() { return g_scale_slice; }
+
+bool ee_scale_auto() { return g_scale_max > 256; }
+
+// Called once for each paced vsync (any thread). slack_ms > 0: the vsync was early by this time, < 0: late.
+void ee_scale_feedback(double slack_ms) {
+    if (!ee_scale_auto()) return;
+    static double sum = 0;
+    static int n = 0;
+    static int shown = 1;
+    sum += slack_ms;
+    if (++n < 30) return;
+    const double mean = sum / n;
+    sum = 0;
+    n = 0;
+    double s = g_scale_target.load(std::memory_order_relaxed) / 256.0;
+    if (mean < -10.0) s *= 1.4;  // far behind (a new scene, the start): a large step
+    else if (mean < 1.5) s *= 1.15;  // fast up: a late emulation stretches the sound
+    else if (mean > 5.0) s /= 1.03;  // slow down: the work of a scene changes
+    s = std::clamp(s, 1.0, g_scale_max / 256.0);
+    g_scale_target.store(static_cast<std::int64_t>(s * 256.0 + 0.5), std::memory_order_relaxed);
+    if (static_cast<int>(s) != shown) {
+        shown = static_cast<int>(s);
+        std::fprintf(stderr, "[ee] auto scale %.2f (mean slack of 30 vsyncs %.2f ms)\n", s, mean);
+    }
 }
 
 // The budget counts down in units of ee_scale256() / 256 EE cycles.
@@ -510,7 +549,8 @@ std::uint64_t hblank_cycles() { return frame_cycles() * 2u / (g_options.pal ? 62
 
 void set_budget(Cpu &c, std::int64_t cycles) {
     g_base = now();
-    const std::int64_t s = ee_scale256();
+    g_scale_slice = g_scale_target.load(std::memory_order_relaxed);
+    const std::int64_t s = g_scale_slice;
     const std::int64_t units = s == 256 ? cycles : std::max<std::int64_t>(1, (cycles * 256 + s - 1) / s);
     g_given = units;
     c.budget = static_cast<std::int32_t>(units);

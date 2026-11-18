@@ -37,6 +37,7 @@
 
 #if defined(__linux__)
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
@@ -109,6 +110,7 @@ struct Device {
     input_absinfo abs[ABS_CNT] = {};
     bool has_abs[ABS_CNT] = {};
     bool keys[KEY_CNT] = {};
+    bool pressed[KEY_CNT] = {};  // a press since the last publish(), also when the release came in the same read
     int abs_value[ABS_CNT] = {};
 };
 
@@ -119,7 +121,8 @@ class Reader {
             scan();
             std::vector<pollfd> fds;
             for (const Device &d : devices_) fds.push_back({d.fd, POLLIN, 0});
-            const int r = fds.empty() ? (sleep_ms(1000), 0) : poll(fds.data(), fds.size(), 1000);
+            const int wait = held_ ? 10 : 1000;  // a held button must be released on time
+            const int r = fds.empty() ? (sleep_ms(wait), 0) : poll(fds.data(), fds.size(), wait);
             if (r < 0 && errno != EINTR) sleep_ms(1000);
             for (std::size_t i = 0; i < fds.size() && r > 0; ++i)
                 if (fds[i].revents) read_device(i);
@@ -130,7 +133,10 @@ class Reader {
 
   private:
     std::vector<Device> devices_;
+    static constexpr int kHoldMs = 150;
     std::uint16_t last_buttons_ = 0xFFFF;
+    std::uint16_t raw_buttons_ = 0, held_ = 0;
+    std::chrono::steady_clock::time_point held_until_[16] = {};
     std::uint8_t last_axes_[4] = {0, 0, 0, 0}, last_l2_ = 0, last_r2_ = 0;
 
     static void sleep_ms(int ms) { usleep(static_cast<useconds_t>(ms) * 1000u); }
@@ -188,7 +194,10 @@ class Reader {
                 return;
             }
             for (std::size_t k = 0; k < static_cast<std::size_t>(n) / sizeof ev[0]; ++k) {
-                if (ev[k].type == EV_KEY && ev[k].code < KEY_CNT) d.keys[ev[k].code] = ev[k].value != 0;
+                if (ev[k].type == EV_KEY && ev[k].code < KEY_CNT) {
+                    d.keys[ev[k].code] = ev[k].value != 0;
+                    if (ev[k].value == 1) d.pressed[ev[k].code] = true;
+                }
                 if (ev[k].type == EV_ABS && ev[k].code < ABS_CNT) d.abs_value[ev[k].code] = ev[k].value;
             }
         }
@@ -224,13 +233,13 @@ class Reader {
             if (d.fd < 0) continue;
             if (d.keyboard) {
                 for (const KeyBit &k : kKeyboard)
-                    if (d.keys[k.code]) buttons |= k.mask;
+                    if (d.keys[k.code] || d.pressed[k.code]) buttons |= k.mask;
                 for (const StickKey &s : kStickKeys)
                     if (d.keys[s.code]) kstick[s.axis] += s.dir;
             }
             if (d.gamepad) {
                 for (const KeyBit &k : kGamepad)
-                    if (d.keys[k.code]) buttons |= k.mask;
+                    if (d.keys[k.code] || d.pressed[k.code]) buttons |= k.mask;
                 const unsigned map[4] = {ABS_RX, ABS_RY, ABS_X, ABS_Y};
                 for (int a = 0; a < 4; ++a)
                     if (d.has_abs[map[a]] && scale(d, map[a]) != 0x80) axes[a] = scale(d, map[a]);
@@ -251,6 +260,16 @@ class Reader {
         }
         for (int a = 0; a < 4; ++a)
             if (kstick[a]) axes[a] = kstick[a] < 0 ? 0x00 : 0xFF;
+        for (Device &d : devices_) std::memset(d.pressed, 0, sizeof d.pressed);
+        // A game that skips frames (PS2_EE_SCALE) reads the pad seldom: a new press stays on for at least kHoldMs.
+        const auto now = std::chrono::steady_clock::now();
+        held_ = 0;
+        for (int b = 0; b < 16; ++b) {
+            const std::uint16_t bit = static_cast<std::uint16_t>(1u << b);
+            if ((buttons & bit) && !(raw_buttons_ & bit)) held_until_[b] = now + std::chrono::milliseconds(kHoldMs);
+            if (!(buttons & bit) && now < held_until_[b]) buttons |= bit, held_ |= bit;
+        }
+        raw_buttons_ = static_cast<std::uint16_t>(buttons & ~held_);
         if (buttons != last_buttons_) set_pad_buttons(buttons, 0);
         for (int a = 0; a < 4; ++a)
             if (axes[a] != last_axes_[a]) set_pad_axis(a, axes[a], 0);
