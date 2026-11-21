@@ -80,7 +80,7 @@ inline bool g_macro_flags = [] {
 }();
 void macro_flags_needed(const char *reader);
 
-inline void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
+inline __attribute__((always_inline)) void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
     const std::uint32_t mac = mac_value(r, dest);
     v.mac = mac;
     std::uint32_t status = v.status & 0xFF0u;
@@ -284,17 +284,24 @@ inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
 }
 
 #if defined(PS2_VU_MACRO_SIMD)
+#define PS2_VU_SIMD_ALWAYS inline __attribute__((always_inline))
+// The flags with the result as a value: the result stays in a vector register. With a reference (macro_flags) the result
+// went through the stack in each operation, also with PS2_VU0_MACRO_FLAGS=0. A call (a cold function) is worse: the
+// caller then keeps its vector registers on the stack (K234 of fpga-recomp).
+PS2_VU_SIMD_ALWAYS void macro_flags_value(Vu0Regs &v, simd::u4 r, unsigned dest) {
+    macro_flags(v, simd::to_reg(r), dest);
+}
 // The result goes into the lanes of dest of fd (of ACC), the flags come from the lanes of dest. The inputs are read
 // before the write, as in arith: fd can be one of the sources.
 inline void arith4(Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
-    const Reg128 r = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd])));
-    if (g_macro_flags) macro_flags(v, r, dest);
-    if (fd) v.vf[fd] = r;
+    const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd]));
+    if (__builtin_expect(g_macro_flags, 0)) macro_flags_value(v, r, dest);
+    if (fd) v.vf[fd] = simd::to_reg(r);
 }
 inline void arith4_acc(Vu0Regs &v, unsigned dest, simd::u4 value) {
-    const Reg128 r = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.acc)));
-    if (g_macro_flags) macro_flags(v, r, dest);
-    v.acc = r;
+    const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.acc));
+    if (__builtin_expect(g_macro_flags, 0)) macro_flags_value(v, r, dest);
+    v.acc = simd::to_reg(r);
 }
 inline simd::u4 vf4(const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
 // One copy of each instruction for the whole program: the generated units call them at about 16000 places.
