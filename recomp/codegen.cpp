@@ -74,6 +74,8 @@ void write_if_changed(const fs::path &path, const std::string &text) {
 std::string group_macro_ops(const std::string &text) {
     static const std::regex op(R"(^    vu::(add|addbc|sub|subbc|mul|mulbc|madd|maddbc|msub|msubbc|adda|addabc|suba|subabc|mula|mulabc|madda|maddabc|msuba|msubabc|opmula|opmsub)\(c\.vu0, (.*)$)");
     static const std::regex mem(R"(^    (ld128|st128)\((.*)$)");
+    // an access of a hot function (split_hot_slow): it has no slow path, only its guard changes
+    static const std::regex hmem(R"(^    (hld128|hst128)\(PS2_HOT(_ST)?\((.*)$)");
     static const std::regex plain(
         R"(^    (c\.vu0\.vf\[\d+\] = c\.r\[\d+\];|c\.r\[\d+\] = c\.vu0\.vf\[\d+\];|vu::move\(c\.vu0, \d+u, \d+u, \d+u\);|)"
         R"(c\.r\[\d+\]\.s?d\[0\] = [^;(]*;|c\.r\[\d+\]\.sd\[0\] = static_cast<std::int\d+_t>\(0x[0-9A-F]+u\);|set32\(c\.r\[\d+\], [^;(]*\);)$)");
@@ -84,11 +86,12 @@ std::string group_macro_ops(const std::string &text) {
         lines.push_back(text.substr(a, b - a));
         a = b + 1;
     }
-    enum Kind { Other, Op, Mem, Plain };
+    enum Kind { Other, Op, Mem, Plain, HotMem };
     std::vector<Kind> kind(lines.size(), Other);
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (std::regex_match(lines[i], op)) kind[i] = Op;
         else if (std::regex_match(lines[i], mem)) kind[i] = Mem;
+        else if (std::regex_match(lines[i], hmem)) kind[i] = HotMem;
         else if (std::regex_match(lines[i], plain)) kind[i] = Plain;
     }
     std::string out;
@@ -111,12 +114,183 @@ std::string group_macro_ops(const std::string &text) {
         for (std::size_t j = i; j <= last; ++j) {
             if (kind[j] == Op && std::regex_match(lines[j], m, op)) out += std::format("    vu::{}_rz(c.vu0, {}\n", m[1].str(), m[2].str());
             else if (kind[j] == Mem && std::regex_match(lines[j], m, mem)) out += std::format("    vu::{}_rz(fpcr_old, {}\n", m[1].str(), m[2].str());
+            else if (kind[j] == HotMem && std::regex_match(lines[j], m, hmem)) out += std::format("    {}(PS2_HOT{}_RZ({}\n", m[1].str(), m[2].str(), m[3].str());
             else out += lines[j] + '\n';
         }
         out += "    vu::fpcr_off(fpcr_old); }\n";
         i = last + 1;
     }
     if (!text.empty() && text.back() != '\n') out.pop_back();
+    return out;
+}
+
+// Hot and slow split of a unit (CodegenOptions::hot_split, option --hot-split of eerecomp).
+// Reason: each memory access of the compiled code has a fast path (RAM, scratchpad) and a call of a slow path
+// (hardware registers). The slow path comes back into the unit, thus the compiler must expect that the call changed
+// each register of the Cpu, and the code of the call is between the hot instructions. On a processor with small
+// caches the hot code of a game then does not stay in the caches.
+// The pass makes two functions from the text of a unit:
+//   Hot (the name of the unit): each access has a guard (PS2_HOT and others, runtime/include/ps2/memory.hpp). If the
+//     address is not in the RAM or the scratchpad, the function leaves with a tail call to the slow function. The
+//     entry number is the number of the access. The hot function has no call of a slow path, thus its Cpu reference
+//     is __restrict.
+//   Slow (suffix _slow, static, cold): the text of the unit without the macro groups, with one entry before each line
+//     that has an access. At each label that has an entry number it goes back to the hot function.
+// The slow function starts at the start of the line of the access. Thus the part of the line before the access runs
+// two times: one time in the hot function and one time in the slow function. The pass allows only parts that give
+// the same result the second time (a condition without a call, a link register that gets a constant). For each other
+// line the hot function leaves before the line.
+struct SplitCount {
+    std::size_t guards = 0, exits = 0;
+};
+
+namespace {
+
+bool no_call(const std::string &s) {
+    static const std::regex call(R"([A-Za-z_][A-Za-z0-9_:]*\s*\()");
+    return !std::regex_search(s, call);
+}
+
+std::size_t arg_end(const std::string &line, std::size_t at) {
+    int depth = 0;
+    for (; at < line.size(); ++at) {
+        const char ch = line[at];
+        if (ch == '(') ++depth;
+        else if (ch == ')') {
+            if (depth == 0) return at;
+            --depth;
+        } else if (ch == ',' && depth == 0) return at;
+    }
+    return std::string::npos;
+}
+
+// The hot form of a line with one access, or an empty text if the line is not safe.
+std::string hot_line(const std::string &line, std::size_t number) {
+    static const std::regex tok(R"((^|[^A-Za-z0-9_:])(ld8|ld16|ld32|ld64|ld128|st8|st16|st32|st64|st128|lwl|lwr|ldl|ldr|swl|swr|sdl|sdr)\()");
+    static const std::regex safe(
+        R"(^    (\{ )?(const (bool|std::uint32_t) t = ([^;]*); )?(c\.r\[(\d+)\]\.sd\[0\] = static_cast<std::int32_t>\(0x[0-9A-Fa-f]+u\); )?(if \((.*)\) \{ )?([^;{}]*)$)");
+    static const std::regex wrap(R"((^|[^A-Za-z0-9_:])(set32|set64|if)\s*\()");
+    std::sregex_iterator it(line.begin(), line.end(), tok), end;
+    if (it == end || std::next(it) != end) return {};
+    const std::smatch &m = *it;
+    const std::string name = m[2].str();
+    const std::string prefix = line.substr(0, static_cast<std::size_t>(m.position(2)));
+    std::smatch p;
+    if (!std::regex_match(prefix, p, safe)) return {};
+    if (!no_call(p[4].str()) || !no_call(p[8].str()) || !no_call(std::regex_replace(p[9].str(), wrap, "$1"))) return {};
+    if (p[2].matched && p[5].matched && p[4].str().find("c.r[" + p[6].str() + "]") != std::string::npos) return {};
+    std::size_t a0 = static_cast<std::size_t>(m.position(0) + m.length(0));
+    const bool unaligned = name.back() == 'l' || name.back() == 'r';  // lwl, lwr, ldl, ldr, swl, swr, sdl, sdr
+    if (unaligned) {
+        const std::size_t comma = arg_end(line, a0);
+        if (comma == std::string::npos || line[comma] != ',') return {};
+        a0 = comma + 1;
+        while (a0 < line.size() && line[a0] == ' ') ++a0;
+    }
+    const std::size_t a1 = arg_end(line, a0);
+    if (a1 == std::string::npos) return {};
+    const bool store = name[0] == 's';
+    std::string macro = unaligned ? (store ? "PS2_HOT_UST" : "PS2_HOT_U") : (store ? "PS2_HOT_ST" : "PS2_HOT");
+    std::string mask = unaligned ? std::format(", {}u", name[1] == 'w' ? 3 : 7) : std::string();
+    // the access of the hot function has the letter h before its name and gets the host address from the guard
+    const std::size_t at = static_cast<std::size_t>(m.position(2));
+    return line.substr(0, at) + "h" + line.substr(at, a0 - at) + std::format("{}({}{}, {}u)", macro, line.substr(a0, a1 - a0), mask, number) +
+           line.substr(a1);
+}
+
+bool has_access(const std::string &line) {
+    static const std::regex tok(R"((^|[^A-Za-z0-9_:])(ld8|ld16|ld32|ld64|ld128|st8|st16|st32|st64|st128|lwl|lwr|ldl|ldr|swl|swr|sdl|sdr)\()");
+    return std::regex_search(line, tok);
+}
+
+}
+
+std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count) {
+    std::vector<std::string> lines;
+    for (std::size_t a = 0; a < text.size();) {
+        std::size_t b = text.find('\n', a);
+        if (b == std::string::npos) b = text.size();
+        lines.push_back(text.substr(a, b - a));
+        a = b + 1;
+    }
+    const std::string head = std::format("void {}(Cpu &c, std::uint32_t entry, std::uint32_t depth) {{", fn);
+    const auto fail = [&] { return group_macro_ops(text); };
+    std::size_t h = 0;
+    while (h < lines.size() && lines[h] != head) ++h;
+    if (h == lines.size()) return fail();
+    // the end of the function: the line "}" before the line "}" of the namespace
+    std::size_t ns = lines.size();
+    while (ns > h && lines[ns - 1] != "}") --ns;
+    if (ns <= h + 1) return fail();
+    std::size_t fend = ns - 1;
+    while (fend > h && lines[fend - 1] != "}") --fend;
+    if (fend <= h + 1) return fail();
+    --fend;  // index of the line "}" of the function
+    std::size_t d = h + 1;
+    while (d < fend && lines[d] != "dispatch_entry:") ++d;
+    std::size_t s_end = d;
+    while (s_end < fend && lines[s_end] != "    }") ++s_end;
+    if (d == fend || s_end == fend) return fail();
+
+    static const std::regex entry_case(R"(^    case (\d+)u: goto ([A-Za-z_][A-Za-z0-9_]*);$)");
+    static const std::regex label_line(R"(^([A-Za-z_][A-Za-z0-9_]*):$)");
+    std::map<std::string, std::string> ids;
+    std::string fallback;
+    std::smatch m;
+    for (std::size_t i = d; i <= s_end; ++i) {
+        if (std::regex_match(lines[i], m, entry_case)) ids[m[2].str()] = m[1].str();
+        else if (lines[i].starts_with("    default:")) fallback = lines[i];
+    }
+    if (fallback.empty()) return fail();
+
+    std::string hot, slow;
+    std::size_t number = 0;
+    for (std::size_t i = s_end + 1; i < fend; ++i) {
+        const std::string &l = lines[i];
+        if (std::regex_match(l, m, label_line)) {
+            hot += l + '\n';
+            slow += l + '\n';
+            if (const auto id = ids.find(m[1].str()); id != ids.end())
+                slow += std::format("    [[clang::musttail]] return {}(c, {}u, depth);\n", fn, id->second);
+            continue;
+        }
+        if (!has_access(l)) {
+            hot += l + '\n';
+            slow += l + '\n';
+            continue;
+        }
+        ++number;
+        const std::string guarded = hot_line(l, number);
+        if (guarded.empty()) {
+            hot += std::format("    {{ entry = {}u; goto slow_exit; }}\n", number);
+            ++count.exits;
+        } else {
+            hot += guarded + '\n';
+            ++count.guards;
+        }
+        slow += std::format("S_{}:\n", number) + l + '\n';
+    }
+    if (number == 0) return fail();
+
+    // the macro groups of the hot function: the guard of an access in a group sets the old FPCR before it leaves
+    hot = group_macro_ops(hot);
+
+    std::string out;
+    for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
+    out += std::format("__attribute__((cold, noinline)) static void {}_slow(Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
+    out += std::format("void {}(Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    for (std::size_t i = h + 1; i <= s_end; ++i) out += lines[i] + '\n';
+    out += hot;
+    out += std::format("    return;\nslow_exit:\n    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n\n", fn);
+    out += std::format("static void {}_slow(Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    for (std::size_t i = h + 1; i < d; ++i) out += lines[i] + '\n';
+    out += "    switch (entry) {\n";
+    for (std::size_t k = 1; k <= number; ++k) out += std::format("    case {}u: goto S_{};\n", k, k);
+    out += fallback + "\n    }\n";
+    out += std::format("dispatch_entry:\n    [[clang::musttail]] return {}(c, entry, depth);\n", fn);
+    out += slow;
+    for (std::size_t i = fend; i < lines.size(); ++i) out += lines[i] + (i + 1 < lines.size() ? "\n" : "");
+    if (!text.empty() && text.back() == '\n' && (out.empty() || out.back() != '\n')) out += '\n';
     return out;
 }
 
@@ -134,6 +308,8 @@ public:
     Generator(const Translation &t, const CodegenOptions &options)
         : image_(*t.image), p_(*t.program), links_(t.links), prefix_(t.prefix), relocatable_(t.relocatable), options_(options),
           layout_(*t.program, options.unit_bits) {}
+
+    const SplitCount &split() const { return split_; }
 
     std::vector<UnitRow> run() {
         add_required_entries();
@@ -329,7 +505,8 @@ private:
         }
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
-        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)), group_macro_ops(out_.str()));
+        write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)),
+                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_) : group_macro_ops(out_.str()));
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
@@ -1090,6 +1267,7 @@ private:
     std::set<std::uint32_t> labels_;
     std::size_t unserved_{};  // branch targets without a label that left through the dispatcher (see unserved())
     std::string *capture_{};
+    SplitCount split_;
     bool collecting_{};
     std::set<std::uint32_t> reached_, called_, resumes_;
     std::uint32_t pending_{};
@@ -1108,10 +1286,14 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     if (live) table << "#define PS2_LIVE_EE 1\n#define PS2_LIVE_EE_DEFINE 1\n#include \"ps2/ee_live_abi.hpp\"\n";
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
+    SplitCount split;
     std::vector<std::string> unit_names;
     for (const Translation &t : translations) {
-        const std::vector<UnitRow> rows = Generator(t, options).run();
+        Generator generator(t, options);
+        const std::vector<UnitRow> rows = generator.run();
         written += rows.size();
+        split.guards += generator.split().guards;
+        split.exits += generator.split().exits;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
             header << "void " << r.function << "(ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
@@ -1172,6 +1354,8 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         const std::string file = entry.path().filename().string();
         if (std::regex_match(file, unit_file) && !kept.contains(file)) fs::remove(entry.path());
     }
+    if (!options.quiet && options.hot_split)
+        std::printf("hot split: %zu accesses with a guard, %zu lines that leave the hot function\n", split.guards, split.exits);
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }
 

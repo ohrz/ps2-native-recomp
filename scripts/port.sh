@@ -178,7 +178,9 @@ if windows=$("${py[@]}" -I "$here/windows.py" list "$elf") && [ -n "$windows" ];
   "${py[@]}" -I "$here/windows.py" trim "$game/overlays" "$game/entries.txt" || true
 fi
 
-translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" --out "$generated" | tail -1; }
+# PS2_EERECOMP_FLAGS: more options for eerecomp, divided by spaces (for example --hot-split)
+read -r -a eeflags <<< "${PS2_EERECOMP_FLAGS:-}"
+translate() { "$tools/eerecomp" "$elf" --entries "$game/entries.txt" "${modules[@]}" "${overlays[@]}" "${toggles[@]}" "${eeflags[@]}" --out "$generated" | tail -1; }
 
 echo "== [3/6] machine code to C++"
 touch "$game/entries.txt"

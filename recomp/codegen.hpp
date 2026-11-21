@@ -31,6 +31,9 @@ struct CodegenOptions {
     // ps2_ee_live_stamp() and ps2_ee_live_init() instead of register_generated_code().
     std::uint64_t live_stamp = 0;
     bool quiet = false;  // no line on stdout
+    // Each unit becomes a hot function and a slow function (eerecomp --hot-split, see split_hot_slow in codegen.cpp).
+    // Needs clang or gcc (statement expressions).
+    bool hot_split = false;
 };
 
 struct Translation {

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Regression: eerecomp --hot-split makes a hot function and a slow function for each unit.
+
+The hot function has a guard at each memory access and no call of a slow path. It leaves with a tail call to the slow
+function, which starts again at the access. Without the option the output does not change.
+No game data is used by this fixture.
+"""
+from pathlib import Path
+import argparse
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--recompiler', type=Path, default=root / 'build/tools/eerecomp')
+args = parser.parse_args()
+# clang only, like scripts/cxx.sh: the runtime headers use clang builtins that GCC lacks
+compiler = shutil.which('clang++')
+if not compiler:
+    raise SystemExit('clang++ required (the runtime headers use clang builtins; GCC cannot compile them)')
+code = [
+    0x8C820000,  # 100000: lw v0, 0(a0)
+    0xAC820004,  # 100004: sw v0, 4(a0)
+    0x80830008,  # 100008: lb v1, 8(a0)
+    0xA0830009,  # 10000C: sb v1, 9(a0)
+    0x9485000A,  # 100010: lhu a1, 10(a0)
+    0xA485000C,  # 100014: sh a1, 12(a0)
+    0xDC860010,  # 100018: ld a2, 16(a0)
+    0xFC860018,  # 10001C: sd a2, 24(a0)
+    0x78870020,  # 100020: lq a3, 32(a0)
+    0x7C870030,  # 100024: sq a3, 48(a0)
+    0x88880043,  # 100028: lwl t0, 67(a0)
+    0x98880040,  # 10002C: lwr t0, 64(a0)
+    0xA8880047,  # 100030: swl t0, 71(a0)
+    0xB8880044,  # 100034: swr t0, 68(a0)
+    0x6889004F,  # 100038: ldl t1, 79(a0)
+    0x6C890048,  # 10003C: ldr t1, 72(a0)
+    0xB0890057,  # 100040: sdl t1, 87(a0)
+    0xB4890050,  # 100044: sdr t1, 80(a0)
+    0x10400002,  # 100048: beq v0, zero, 100054
+    0xAC820058,  # 10004C: sw v0, 88(a0)        (store in a delay slot)
+    0x8C82005C,  # 100050: lw v0, 92(a0)
+    0x0C040019,  # 100054: jal 100064
+    0xAC820060,  # 100058: sw v0, 96(a0)        (store in the delay slot of a call)
+    0x03E00008,  # 10005C: jr ra
+    0x8C820064,  # 100060: lw v0, 100(a0)       (load in the delay slot of a return)
+    0x03E00008,  # 100064: jr ra
+    0x00000000,  # 100068: nop
+]
+ACCESS = r'\b(ld8|ld16|ld32|ld64|ld128|st8|st16|st32|st64|st128|lwl|lwr|ldl|ldr|swl|swr|sdl|sdr)\('
+
+
+def translate(work, out, *options):
+    result = subprocess.run([str(args.recompiler.resolve()), str(work / 'input.elf'), '--entries', str(work / 'entries.txt'),
+                             *options, '--out', str(work / out)], check=True, capture_output=True, text=True)
+    return result.stdout
+
+
+with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
+    work = Path(temp)
+    size = 4 * len(code)
+    data = bytearray(0x100 + size)
+    data[:7] = b'\x7fELF\x01\x01\x01'
+    struct.pack_into('<HHIIIIIHHHHHH', data, 16, 2, 8, 1, 0x100000, 52, 0, 0, 52, 32, 1, 40, 0, 0)
+    struct.pack_into('<8I', data, 52, 1, 0x100, 0x100000, 0, size, size, 5, 4)
+    struct.pack_into('<%dI' % len(code), data, 0x100, *code)
+    (work / 'input.elf').write_bytes(data)
+    (work / 'entries.txt').write_text('100000\n100064\n')
+    plain = translate(work, 'plain')
+    assert 'hot split' not in plain, plain
+    plain_text = (work / 'plain' / 'unit_0000.cpp').read_text()
+    assert 'PS2_HOT' not in plain_text and '_slow' not in plain_text, 'the output without the option has parts of the split'
+    accesses = len(re.findall(ACCESS, plain_text))
+    assert accesses == 22, f'{accesses} accesses in the plain unit, 22 expected'
+
+    report = translate(work, 'split', '--hot-split')
+    found = re.search(r'hot split: (\d+) accesses with a guard, (\d+) lines that leave the hot function', report)
+    assert found, report
+    guards, exits = int(found.group(1)), int(found.group(2))
+    text = (work / 'split' / 'unit_0000.cpp').read_text()
+    at = text.index('\nvoid unit_0000(Cpu &__restrict c, ')
+    end = text.index('slow_exit:', at)
+    hot, slow = text[at:end], text[text.index('static void unit_0000_slow(', end):]
+    assert guards + exits == accesses, f'{guards} guards and {exits} exits for {accesses} accesses'
+    assert exits == 0, f'{exits} lines leave the hot function'
+    assert hot.count('PS2_HOT') == guards, f'{hot.count("PS2_HOT")} guards in the hot function, {guards} in the report'
+    assert not re.search(ACCESS, hot), 'the hot function has an access with a slow path'
+    assert len(re.findall(ACCESS, slow)) == accesses, 'the slow function does not have all accesses'
+    assert 'PS2_HOT' not in slow, 'the slow function has a guard'
+    for number in range(1, guards + 1):
+        assert f', {number}u)' in hot and f'case {number}u: goto S_{number};' in slow, f'access {number} has no slow entry'
+    assert '[[clang::musttail]] return unit_0000_slow(c, entry, depth);' in text, 'no tail call to the slow function'
+    for out in ('plain', 'split'):
+        subprocess.run([compiler, '-std=c++20', '-fsyntax-only', '-Werror', '-I' + str(root / 'runtime/include'),
+                        '-I' + str(work / out), *map(str, (work / out).glob('*.cpp'))], check=True)
+print(f'Hot split regression passed ({guards} guards)')
