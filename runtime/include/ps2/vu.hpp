@@ -196,19 +196,28 @@ PS2_VU_SIMD_INLINE u4 mul4_exact(u4 a, u4 b) {
 //   d >= 25 all bits. cut() clears these bits first. Then the sum of the two operands is exact before the rounding, and the
 //   rounding toward zero gives the bits of fp::add (also the +0 of x - x and the sign of the zeros).
 // - The VU has no infinity and no NaN: the exponent 255 is a number, and a result above the largest float is the largest value
-//   with the exponent 255. A lane with an input exponent of 254 or more (add), or 255 or a product exponent of 254 or more (mul),
-//   thus goes to the exact form (add4_exact, mul4_exact). These do not occur in the GoW2 fight.
+//   with the exponent 255. On the A53 an input with the exponent 255 gives a result with the exponent 255 (infinity or NaN), and
+//   an overflow gives the largest finite float (exponent 254) in this mode. Thus a result with an exponent of 254 or more in a
+//   lane (high_result) goes to the exact form (add4_exact, mul4_exact). All other results have the bits of the VU. One check
+//   of the result replaces the checks of the two input exponents. These results do not occur in the GoW2 fight.
 // The FPCR has the mode only between the two MSR instructions. The "+w" operands tie the float operation to them, so the compiler
 // cannot move it out. Use these functions only in functions that have no other float operation (the macro instructions).
 // Test: tests/vu_macro_simd.cpp (special values and random pairs against fp::add and fp::mul).
-PS2_VU_SIMD_INLINE bool any_lane(i4 m) { return vmaxvq_u32((uint32x4_t)m) != 0u; }
+PS2_VU_SIMD_INLINE bool high_result(u4 r) {
+    return vmaxvq_u32(vcgeq_u32(vshlq_n_u32((uint32x4_t)r, 1), vdupq_n_u32(0xFE000000u))) != 0u;
+}
+// Clears the bits of the operand with the smaller exponent that fp::add loses: d - 1 bits for an exponent difference d of
+// 1 to 24, the full operand (the result is +0) for d of 25 or more. The other operand is not zero then.
+// xa and xb have no sign bit, thus the exponent is the top byte and the unsigned order is the order of the absolute values.
 PS2_VU_SIMD_INLINE void cut(u4 &a, u4 &b) {
-    const i4 d = (i4)((a >> 23) & 0xFFu) - (i4)((b >> 23) & 0xFFu);
-    const i4 all = {31, 31, 31, 31}, none = {0, 0, 0, 0};
-    const i4 kb = d >= 25 ? all : __builtin_elementwise_max(d - 1, none);
-    const i4 ka = -d >= 25 ? all : __builtin_elementwise_max(-d - 1, none);
-    b &= ~((splat(1u) << (u4)kb) - 1u);
-    a &= ~((splat(1u) << (u4)ka) - 1u);
+    const uint32x4_t xa = vshlq_n_u32((uint32x4_t)a, 1), xb = vshlq_n_u32((uint32x4_t)b, 1);
+    const uint32x4_t d = vshrq_n_u32(vreinterpretq_u32_u8(vabdq_u8(vreinterpretq_u8_u32(xa), vreinterpretq_u8_u32(xb))), 24);
+    const uint32x4_t lost = vqsubq_u32(d, vdupq_n_u32(1u));
+    // The shift count of a lane with d above 24 can be wrong for USHL (a signed byte): vbicq clears these lanes.
+    const uint32x4_t keep = vbicq_u32(vshlq_u32(vdupq_n_u32(~0u), vreinterpretq_s32_u32(lost)), vcgtq_u32(d, vdupq_n_u32(24u)));
+    const uint32x4_t a_small = vcgtq_u32(xb, xa);  // equal exponents: keep has all bits, the side has no effect
+    a = (u4)vandq_u32((uint32x4_t)a, vornq_u32(keep, a_small));
+    b = (u4)vandq_u32((uint32x4_t)b, vorrq_u32(keep, a_small));
 }
 PS2_VU_SIMD_INLINE std::uint64_t fpcr_rz() {
     std::uint64_t old;
@@ -219,35 +228,36 @@ PS2_VU_SIMD_INLINE std::uint64_t fpcr_rz() {
 // (no fused multiply-add).
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
-    const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
-    if (__builtin_expect(any_lane((ea >= 254u) | (eb >= 254u)), 0)) return add4_exact(a, b);
-    cut(a, b);
+    u4 ca = a, cb = b;
+    cut(ca, cb);
+    f4 r;
     if constexpr (!S) {
-        f4 r = (f4)a + (f4)b;
+        r = (f4)ca + (f4)cb;
         asm volatile("" : "+w"(r));
-        return (u4)r;
+    } else {
+        const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
+        f4 fa = (f4)ca, fb = (f4)cb;
+        asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
+        r = fa + fb;
+        asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
     }
-    const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
-    f4 fa = (f4)a, fb = (f4)b;
-    asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
-    f4 r = fa + fb;
-    asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
+    if (__builtin_expect(high_result((u4)r), 0)) return add4_exact(a, b);
     return (u4)r;
 }
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
-    const u4 ea = (a >> 23) & 0xFFu, eb = (b >> 23) & 0xFFu;
-    if (__builtin_expect(any_lane((ea == 255u) | (eb == 255u) | (ea + eb >= 381u)), 0)) return mul4_exact(a, b);
+    f4 r;
     if constexpr (!S) {
-        f4 r = (f4)a * (f4)b;
+        r = (f4)a * (f4)b;
         asm volatile("" : "+w"(r));
-        return (u4)r;
+    } else {
+        const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
+        f4 fa = (f4)a, fb = (f4)b;
+        asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
+        r = fa * fb;
+        asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
     }
-    const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
-    f4 fa = (f4)a, fb = (f4)b;
-    asm volatile("msr fpcr, %2" : "+w"(fa), "+w"(fb) : "r"(mode));
-    f4 r = fa * fb;
-    asm volatile("msr fpcr, %1" : "+w"(r) : "r"(old));
+    if (__builtin_expect(high_result((u4)r), 0)) return mul4_exact(a, b);
     return (u4)r;
 }
 #else
