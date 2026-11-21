@@ -58,6 +58,7 @@
 //                                           dump (docs/gs-dump.md). Offline test of the stream.
 //               PS2_GS_FPGA_MODEL_MEM=<file> the GS memory of the model (4 MiB), for the unit test
 //               PS2_GS_FPGA_MODEL_STUCK=1   the model reads nothing from the ring (test of the fallback)
+//               PS2_GS_FPGA_MODEL_CORE_FLAGS=N  test: the sticky flags of gs_core in CORE_STATUS of the model
 //               PS2_GS_FPGA_MODEL_QW_NS=N   test: the model GS needs N ns for each quadword. GIF_RD_PTR
 //                                           and GIF_STATUS follow this time, the dump does not change
 //               PS2_GS_FPGA_MODEL_LOAD_NS=N test: each 64-bit load from the model memory takes N ns
@@ -153,6 +154,7 @@ struct Model {
         if (bytes) std::fwrite(payload, 1, bytes, file);
     }
     bool stuck = false;  // test: the model reads nothing from the ring (PS2_GS_FPGA_MODEL_STUCK=1)
+    std::uint32_t core_flags = 0;  // test: CORE_STATUS bits 15 to 0 (PS2_GS_FPGA_MODEL_CORE_FLAGS)
     std::uint64_t qw_ns = 0, load_ns = 0;  // test: PS2_GS_FPGA_MODEL_QW_NS, PS2_GS_FPGA_MODEL_LOAD_NS
     struct Segment {
         std::uint32_t start, qwc;  // ring offset in bytes, quadwords
@@ -210,7 +212,7 @@ struct Model {
         case GS_REGS_OFF_IRQ_STATUS: return m.irq;
         case GS_REGS_OFF_FB_STATUS: return m.front << 1;
         case GS_REGS_OFF_FB_COUNT: return m.frames & 0xFFFFu;
-        case GS_REGS_OFF_CORE_STATUS: return GS_REGS_CORE_STATUS_PRESENT | GS_REGS_CORE_STATUS_IDLE;
+        case GS_REGS_OFF_CORE_STATUS: return GS_REGS_CORE_STATUS_PRESENT | GS_REGS_CORE_STATUS_IDLE | (m.core_flags & GS_REGS_CORE_STATUS_FLAGS_MASK);
         default: return off < GS_REGS_BLOCK_SIZE ? m.regs[off / 4] : 0;
         }
     }
@@ -306,6 +308,7 @@ private:
     void present_loop();
     void quiesce();
     void stop_present();
+    void report_core_status();
 
     bool mirror_;
     std::atomic<bool> failed_{false};  // the present thread (PS2_GS_FPGA_ASYNC) can also fail
@@ -390,6 +393,24 @@ private:
     std::uint64_t n_syncs_ = 0, n_read_bytes_ = 0;  // sync_memory calls, bytes of copy_from_ddr
 };
 
+// The sticky flags of gs_core since the last GS reset (CORE_STATUS bits 15 to 0, gs_core.vhd). A flag
+// shows a feature that the core does not draw, thus the picture can differ from the CPU GS (PLAN O24).
+// Flag 7 is normal: the CPU GS of the backend does TRXDIR 1 and 2 (D15).
+void Fpga::report_core_status() {
+    static const char *const kNames[16] = {"PRIM 7", "TME with a point or a line", "FGE", "3", "ZBUF format", "DATE",
+                                           "FRAME format", "TRXDIR 1 or 2", "8", "filter change in the pipeline",
+                                           "latency of gs_pixel", "o_over of gs_tri_iip", "12", "13", "14", "15"};
+    std::uint32_t core = 0;
+    gsfpga_reg_read(&dev_, GS_REGS_OFF_CORE_STATUS, &core);
+    if (!(core & GS_REGS_CORE_STATUS_PRESENT)) return;
+    const std::uint32_t flags = core & GS_REGS_CORE_STATUS_FLAGS_MASK;
+    std::string names;
+    for (unsigned i = 0; i < 16; ++i)
+        if (flags & (1u << i)) names += std::string(names.empty() ? "" : ", ") + std::to_string(i) + " " + kNames[i];
+    std::fprintf(stderr, "[gs-fpga] CORE_STATUS 0x%08X: flags 0x%04X (%s)%s\n", core, flags, names.empty() ? "none" : names.c_str(),
+                 (flags & ~(1u << 7)) ? ", the picture can differ from the CPU GS" : "");
+}
+
 Fpga::~Fpga() {
     stop_present();
     close_display();
@@ -407,6 +428,7 @@ Fpga::~Fpga() {
         std::fprintf(stderr, "[gs-fpga] PS2_GS_FPGA_ASYNC: %llu display frames, %llu skipped, %llu fence timeouts, fence wait %.1f ms\n",
                      static_cast<unsigned long long>(n_presented_), static_cast<unsigned long long>(n_skipped_),
                      static_cast<unsigned long long>(n_fence_timeouts_), fence_wait_ms_);
+    report_core_status();
     if (vu1_) {
         std::uint32_t runs = 0, pairs = 0, unsup = 0;
         gsfpga_reg_read(&dev_, kOffVu1Runs, &runs);
@@ -487,6 +509,7 @@ bool Fpga::open() {
         gsfpga_region_init(&region_, model_memory_.data(), base, kRegion, 0);
         model_->ring = model_memory_.data() + kRingOffset;
         model_->stuck = os::env("PS2_GS_FPGA_MODEL_STUCK") == "1";
+        model_->core_flags = static_cast<std::uint32_t>(env_u64("PS2_GS_FPGA_MODEL_CORE_FLAGS", 0));
         model_->qw_ns = env_u64("PS2_GS_FPGA_MODEL_QW_NS", 0);
         model_->load_ns = env_u64("PS2_GS_FPGA_MODEL_LOAD_NS", 0);
         static const gsfpga_ops_t ops = {Model::read32, Model::write32, nullptr, nullptr, nullptr, nullptr, nullptr};
