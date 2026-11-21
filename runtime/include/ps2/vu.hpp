@@ -581,9 +581,31 @@ inline void mr32(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
     const Reg128 s = v.vf[fs];
     apply(v, dest, ft, [&](int i) { return s.w[(i + 1) & 3]; });
 }
-inline void ftoi(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
+inline void ftoi_scalar(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
     apply(v, dest, ft, [&](int i) { return fp::to_fixed(v.vf[fs].w[i], fraction); });
 }
+#if defined(PS2_VU_MACRO_SIMD) && defined(__aarch64__)
+// FTOI0, FTOI4, FTOI12 and FTOI15 with four lanes: FCVTZS with fraction bits multiplies by 2^fraction without a rounding step,
+// truncates and saturates (0x7FFFFFFF, 0x80000000), as fp::to_fixed. A denormal gives 0. The magnitude is first cut at the
+// largest finite float, thus an exponent of 255 (a number on the VU, an infinity or a NaN on the A53) saturates. The fraction
+// is a constant in the generated code, thus the switch goes away. Test: tests/vu_macro_simd.cpp (part "ftoi").
+inline void ftoi(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
+    const simd::u4 x = simd::load(v.vf[fs]);
+    const simd::u4 m = __builtin_elementwise_min(x & 0x7FFFFFFFu, simd::splat(0x7F7FFFFFu)) | (x & 0x80000000u);
+    const float32x4_t f = (float32x4_t)m;
+    simd::u4 r;
+    switch (fraction) {
+    case 0: r = (simd::u4)vcvtq_s32_f32(f); break;
+    case 4: r = (simd::u4)vcvtq_n_s32_f32(f, 4); break;
+    case 12: r = (simd::u4)vcvtq_n_s32_f32(f, 12); break;
+    case 15: r = (simd::u4)vcvtq_n_s32_f32(f, 15); break;
+    default: ftoi_scalar(v, dest, ft, fs, fraction); return;
+    }
+    if (ft) v.vf[ft] = simd::to_reg(simd::sel(simd::dest_mask(dest), r, simd::load(v.vf[ft])));
+}
+#else
+inline void ftoi(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) { ftoi_scalar(v, dest, ft, fs, fraction); }
+#endif
 inline void itof(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
     apply(v, dest, ft, [&](int i) { return fp::from_fixed(v.vf[fs].sw[i], fraction); });
 }

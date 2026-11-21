@@ -293,6 +293,38 @@ void program_flags(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
 
 }  // namespace
 
+// FTOI0, FTOI4, FTOI12 and FTOI15 (vu::ftoi) against fp::to_fixed for each lane, with each dest mask: all exponents with
+// edge mantissas and both signs, then random inputs. ft = fs and ft = 0 (no write) are in the random part.
+void ftoi_check(std::uint64_t randoms, const std::vector<std::uint32_t> &sp) {
+    std::uint64_t checked = 0, bad = 0;
+    std::vector<std::uint32_t> in = sp;
+    for (std::uint32_t e = 0; e < 256; ++e)
+        for (std::uint32_t m : {0u, 1u, 0x400000u, 0x7FFFFFu})
+            for (std::uint32_t s : {0u, 0x80000000u}) in.push_back(s | (e << 23) | m);
+    for (std::uint64_t n = 0; n < randoms / 4; ++n) in.push_back(rnd());
+    const int fractions[4] = {0, 4, 12, 15};
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        const int fraction = fractions[i & 3];
+        const unsigned dest = 1u + static_cast<unsigned>(i % 15u);
+        const unsigned fs = 1u + static_cast<unsigned>(rnd() % 31u);
+        unsigned ft = static_cast<unsigned>(rnd() % 32u);
+        if ((i & 7u) == 0) ft = fs;
+        Vu0Regs v{};
+        for (int r = 1; r < 32; ++r)
+            for (int k = 0; k < 4; ++k) v.vf[r].w[k] = rnd();
+        for (int k = 0; k < 4; ++k) v.vf[fs].w[k] = in[(i + static_cast<std::size_t>(k) * 7u) % in.size()];
+        Vu0Regs want = v;
+        vu::ftoi_scalar(want, dest, ft, fs, fraction);
+        vu::ftoi(v, dest, ft, fs, fraction);
+        ++checked;
+        if (std::memcmp(&v, &want, sizeof v) != 0) {
+            if (bad < 4) std::printf("  ftoi%d dest %X ft %u fs %u x %08X: %08X, want %08X\n", fraction, dest, ft, fs, want.vf[fs].w[0], v.vf[ft].w[0], want.vf[ft].w[0]);
+            ++bad;
+        }
+    }
+    report("ftoi (FTOI0, FTOI4, FTOI12, FTOI15)", checked, bad);
+}
+
 int main(int argc, char **argv) {
     const std::uint64_t randoms = argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 20000000ull;
     const std::vector<std::uint32_t> sp = specials();
@@ -328,6 +360,7 @@ int main(int argc, char **argv) {
 #else
     std::printf("NOT RUN four-lane arithmetic: this build has no PS2_VU_MACRO_SIMD (AVX2 or AArch64)\n");
 #endif
+    ftoi_check(randoms, sp);
     mac_flags(randoms / 4, sp);
     program_flags(randoms / 4, sp);
     return g_failed ? 1 : 0;
