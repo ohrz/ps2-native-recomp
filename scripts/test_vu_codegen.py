@@ -524,7 +524,7 @@ Options g_options;
 namespace gif { void transfer(int, const std::uint8_t *, std::uint32_t) {} }
 namespace gs::queue {
 Ring &vu() { static Ring ring; return ring; }
-Role &role() { static Role r = Role::Emulation; return r; }
+thread_local Role g_role = Role::Emulation;  // queue.hpp has role() inline
 bool vu_active() { return false; }
 void Ring::post(Type, std::uint32_t, std::uint32_t, const void *, std::uint32_t, bool) {}
 }
