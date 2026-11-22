@@ -20,11 +20,11 @@ namespace ps2 {
 constexpr std::uint32_t kFcr31Fixed = 0x01000001u;
 constexpr std::uint32_t kFcr31Writable = 0x0083C078u;
 
-std::uint32_t cfc1(Cpu &c, std::uint32_t reg) {
+std::uint32_t cfc1(PS2_NE Cpu &c, std::uint32_t reg) {
     return reg < 16 ? 0x2E30u : (c.fcr31 | kFcr31Fixed);
 }
 
-void ctc1(Cpu &c, std::uint32_t reg, std::uint32_t value) {
+void ctc1(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value) {
     if (reg == 31) c.fcr31 = value & kFcr31Writable;
 }
 
@@ -116,7 +116,7 @@ void start_from_ee(std::uint32_t address) {
 
 }
 
-std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
+std::uint32_t cfc2(PS2_NE Cpu &c, std::uint32_t reg) {
     Vu0Regs &v = c.vu0;
     switch (reg) {
     case 16: vu::macro_flags_needed("CFC2 of the status"); return v.status;
@@ -138,7 +138,7 @@ std::uint32_t cfc2(Cpu &c, std::uint32_t reg) {
     }
 }
 
-void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value) {
+void ctc2(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value) {
     Vu0Regs &v = c.vu0;
     switch (reg) {
     case 16: v.status = (v.status & 0x3Fu) | (value & 0xFC0u); break;
@@ -158,10 +158,10 @@ void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value) {
     }
 }
 
-bool vu0_busy(Cpu &) { return false; }
-void vu0_wait(Cpu &) {}
+bool vu0_busy(PS2_NE Cpu &) { return false; }
+void vu0_wait(PS2_NE Cpu &) {}
 std::uint8_t *vu0_data() { return g_vu0_mem; }
 
-bool cpcond0(Cpu &) { return dmac::cpcond0(); }
+bool cpcond0(PS2_NE Cpu &) { return dmac::cpcond0(); }
 
 }

@@ -21,7 +21,7 @@ void exit_reports();
 inline bool lane(unsigned dest, int i) { return dest & (8u >> i); }
 
 template <typename F>
-inline void apply(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
+inline void apply(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, F f) {
     Reg128 r = v.vf[fd];
     for (int i = 0; i < 4; ++i)
         if (lane(dest, i)) r.w[i] = f(i);
@@ -80,7 +80,7 @@ inline bool g_macro_flags = [] {
 }();
 void macro_flags_needed(const char *reader);
 
-inline __attribute__((always_inline)) void macro_flags(Vu0Regs &v, const Reg128 &r, unsigned dest) {
+inline __attribute__((always_inline)) void macro_flags(PS2_NE Vu0Regs &v, const Reg128 &r, unsigned dest) {
     const std::uint32_t mac = mac_value(r, dest);
     v.mac = mac;
     std::uint32_t status = v.status & 0xFF0u;
@@ -224,15 +224,20 @@ PS2_VU_SIMD_INLINE std::uint64_t fpcr_rz() {
     asm volatile("mrs %0, fpcr" : "=r"(old));
     return old;
 }
-// S false: the caller has set the mode before (fpcr_on, fpcr_off). The empty asm keeps the sum and the product apart
-// (no fused multiply-add).
+// S false: the caller has set the mode before (fpcr_on, fpcr_off). The empty asm after the operation keeps the sum and
+// the product apart (no fused multiply-add). The empty asm before the operation ties the operands to a place after the
+// MSR of fpcr_on. Without it the compiler can do the operation before that MSR, when it has the operands in registers
+// from before: the asm of fpcr_on does not stop a value that the compiler does not load from the memory again (PS2_NE,
+// attr.hpp).
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) {
     u4 ca = a, cb = b;
     cut(ca, cb);
     f4 r;
     if constexpr (!S) {
-        r = (f4)ca + (f4)cb;
+        f4 fa = (f4)ca, fb = (f4)cb;
+        asm volatile("" : "+w"(fa), "+w"(fb));
+        r = fa + fb;
         asm volatile("" : "+w"(r));
     } else {
         const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
@@ -248,7 +253,9 @@ template <bool S = true>
 PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
     f4 r;
     if constexpr (!S) {
-        r = (f4)a * (f4)b;
+        f4 fa = (f4)a, fb = (f4)b;
+        asm volatile("" : "+w"(fa), "+w"(fb));
+        r = fa * fb;
         asm volatile("" : "+w"(r));
     } else {
         const std::uint64_t old = fpcr_rz(), mode = old | (1u << 24) | (3u << 22);
@@ -276,7 +283,7 @@ PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4<S>(a, b ^ 0x80000000u); }
 #endif
 
 template <typename F>
-inline void arith(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
+inline void arith(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, F f) {
     Reg128 r = v.vf[fd];
     for (int i = 0; i < 4; ++i)
         if (lane(dest, i)) r.w[i] = f(i);
@@ -285,7 +292,7 @@ inline void arith(Vu0Regs &v, unsigned dest, unsigned fd, F f) {
 }
 
 template <typename F>
-inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
+inline void arith_acc(PS2_NE Vu0Regs &v, unsigned dest, F f) {
     Reg128 r = v.acc;
     for (int i = 0; i < 4; ++i)
         if (lane(dest, i)) r.w[i] = f(i);
@@ -298,22 +305,22 @@ inline void arith_acc(Vu0Regs &v, unsigned dest, F f) {
 // The flags with the result as a value: the result stays in a vector register. With a reference (macro_flags) the result
 // went through the stack in each operation, also with PS2_VU0_MACRO_FLAGS=0. A call (a cold function) is worse: the
 // caller then keeps its vector registers on the stack (K234 of fpga-recomp).
-PS2_VU_SIMD_ALWAYS void macro_flags_value(Vu0Regs &v, simd::u4 r, unsigned dest) {
+PS2_VU_SIMD_ALWAYS void macro_flags_value(PS2_NE Vu0Regs &v, simd::u4 r, unsigned dest) {
     macro_flags(v, simd::to_reg(r), dest);
 }
 // The result goes into the lanes of dest of fd (of ACC), the flags come from the lanes of dest. The inputs are read
 // before the write, as in arith: fd can be one of the sources.
-inline void arith4(Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
+inline void arith4(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
     const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd]));
     if (__builtin_expect(g_macro_flags, 0)) macro_flags_value(v, r, dest);
     if (fd) v.vf[fd] = simd::to_reg(r);
 }
-inline void arith4_acc(Vu0Regs &v, unsigned dest, simd::u4 value) {
+inline void arith4_acc(PS2_NE Vu0Regs &v, unsigned dest, simd::u4 value) {
     const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.acc));
     if (__builtin_expect(g_macro_flags, 0)) macro_flags_value(v, r, dest);
     v.acc = simd::to_reg(r);
 }
-inline simd::u4 vf4(const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
+inline simd::u4 vf4(PS2_NE const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
 // One copy of each instruction for the whole program: the generated units call them at about 16000 places.
 // PS2_VU_MACRO_INLINE=1 (for a PGO build): the compiler can inline them where the profile shows hot calls. On the
 // ZCU106 (fight of GoW2) this gave 1.17 ms less CPU time on the emulation thread for each frame.
@@ -324,161 +331,161 @@ inline simd::u4 vf4(const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); 
 #endif
 
 template <bool S = true>
-PS2_VU_MACRO_OP void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::add4<S>(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void add(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::add4<S>(vf4(v, fs), vf4(v, ft))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::add4<S>(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void addbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::add4<S>(vf4(v, fs), simd::splat(t))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::sub4<S>(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void sub(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::sub4<S>(vf4(v, fs), vf4(v, ft))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::sub4<S>(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void subbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::sub4<S>(vf4(v, fs), simd::splat(t))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::mul4<S>(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void mul(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) { arith4(v, dest, fd, simd::mul4<S>(vf4(v, fs), vf4(v, ft))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::mul4<S>(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void mulbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) { arith4(v, dest, fd, simd::mul4<S>(vf4(v, fs), simd::splat(t))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+PS2_VU_MACRO_OP void madd(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith4(v, dest, fd, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+PS2_VU_MACRO_OP void maddbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith4(v, dest, fd, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+PS2_VU_MACRO_OP void msub(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith4(v, dest, fd, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+PS2_VU_MACRO_OP void msubbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith4(v, dest, fd, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
-inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void max(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void maxbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], t); });
 }
-inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void mini(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void minibc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
 }
 
 template <bool S = true>
-PS2_VU_MACRO_OP void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::add4<S>(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void adda(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::add4<S>(vf4(v, fs), vf4(v, ft))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::add4<S>(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void addabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::add4<S>(vf4(v, fs), simd::splat(t))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::sub4<S>(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void suba(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::sub4<S>(vf4(v, fs), vf4(v, ft))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::sub4<S>(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void subabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::sub4<S>(vf4(v, fs), simd::splat(t))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::mul4<S>(vf4(v, fs), vf4(v, ft))); }
+PS2_VU_MACRO_OP void mula(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) { arith4_acc(v, dest, simd::mul4<S>(vf4(v, fs), vf4(v, ft))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::mul4<S>(vf4(v, fs), simd::splat(t))); }
+PS2_VU_MACRO_OP void mulabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) { arith4_acc(v, dest, simd::mul4<S>(vf4(v, fs), simd::splat(t))); }
 template <bool S = true>
-PS2_VU_MACRO_OP void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+PS2_VU_MACRO_OP void madda(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith4_acc(v, dest, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+PS2_VU_MACRO_OP void maddabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith4_acc(v, dest, simd::add4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+PS2_VU_MACRO_OP void msuba(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith4_acc(v, dest, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), vf4(v, ft))));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+PS2_VU_MACRO_OP void msubabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith4_acc(v, dest, simd::sub4<S>(simd::load(v.acc), simd::mul4<S>(vf4(v, fs), simd::splat(t))));
 }
 
 // ACC.xyz = fs.yzx * ft.zxy, ACC.w stays. OPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy, fd.w stays.
 template <bool S = true>
-inline simd::u4 outer4(const Vu0Regs &v, unsigned fs, unsigned ft) {
+inline simd::u4 outer4(PS2_NE const Vu0Regs &v, unsigned fs, unsigned ft) {
     const simd::u4 s = vf4(v, fs), t = vf4(v, ft);
     return simd::mul4<S>(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3));
 }
 template <bool S = true>
-PS2_VU_MACRO_OP void opmula(Vu0Regs &v, unsigned fs, unsigned ft) { arith4_acc(v, 14u, outer4<S>(v, fs, ft)); }
+PS2_VU_MACRO_OP void opmula(PS2_NE Vu0Regs &v, unsigned fs, unsigned ft) { arith4_acc(v, 14u, outer4<S>(v, fs, ft)); }
 template <bool S = true>
-PS2_VU_MACRO_OP void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { arith4(v, 14u, fd, simd::sub4<S>(simd::load(v.acc), outer4<S>(v, fs, ft))); }
+PS2_VU_MACRO_OP void opmsub(PS2_NE Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { arith4(v, 14u, fd, simd::sub4<S>(simd::load(v.acc), outer4<S>(v, fs, ft))); }
 #else
-inline void add(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void add(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void addbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void addbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], t); });
 }
-inline void sub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void sub(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::sub(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void subbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void subbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith(v, dest, fd, [&](int i) { return fp::sub(v.vf[fs].w[i], t); });
 }
-inline void mul(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void mul(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::mul(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void mulbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void mulbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith(v, dest, fd, [&](int i) { return fp::mul(v.vf[fs].w[i], t); });
 }
-inline void madd(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void madd(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
 }
-inline void maddbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void maddbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
-inline void msub(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void msub(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
 }
-inline void msubbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void msubbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     arith(v, dest, fd, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
-inline void max(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void max(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void maxbc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void maxbc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     apply(v, dest, fd, [&](int i) { return fp::vu_max(v.vf[fs].w[i], t); });
 }
-inline void mini(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+inline void mini(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void minibc(Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+inline void minibc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
     apply(v, dest, fd, [&](int i) { return fp::vu_min(v.vf[fs].w[i], t); });
 }
 
-inline void adda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+inline void adda(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith_acc(v, dest, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void addabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+inline void addabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith_acc(v, dest, [&](int i) { return fp::add(v.vf[fs].w[i], t); });
 }
-inline void suba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+inline void suba(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith_acc(v, dest, [&](int i) { return fp::sub(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void subabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+inline void subabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith_acc(v, dest, [&](int i) { return fp::sub(v.vf[fs].w[i], t); });
 }
-inline void mula(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+inline void mula(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith_acc(v, dest, [&](int i) { return fp::mul(v.vf[fs].w[i], v.vf[ft].w[i]); });
 }
-inline void mulabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+inline void mulabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith_acc(v, dest, [&](int i) { return fp::mul(v.vf[fs].w[i], t); });
 }
-inline void madda(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+inline void madda(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith_acc(v, dest, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
 }
-inline void maddabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+inline void maddabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith_acc(v, dest, [&](int i) { return fp::add(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
-inline void msuba(Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+inline void msuba(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
     arith_acc(v, dest, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], v.vf[ft].w[i])); });
 }
-inline void msubabc(Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+inline void msubabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
     arith_acc(v, dest, [&](int i) { return fp::sub(v.acc.w[i], fp::mul(v.vf[fs].w[i], t)); });
 }
 
-inline void opmula(Vu0Regs &v, unsigned fs, unsigned ft) {
+inline void opmula(PS2_NE Vu0Regs &v, unsigned fs, unsigned ft) {
     const Reg128 s = v.vf[fs], t = v.vf[ft];
     v.acc.w[0] = fp::mul(s.w[1], t.w[2]);
     v.acc.w[1] = fp::mul(s.w[2], t.w[0]);
@@ -486,7 +493,7 @@ inline void opmula(Vu0Regs &v, unsigned fs, unsigned ft) {
     macro_flags(v, v.acc, 14u);
 }
 
-inline void opmsub(Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
+inline void opmsub(PS2_NE Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
     const Reg128 s = v.vf[fs], t = v.vf[ft];
     Reg128 r = v.vf[fd];
     r.w[0] = fp::sub(v.acc.w[0], fp::mul(s.w[1], t.w[2]));
@@ -581,17 +588,17 @@ inline constexpr auto &opmula_rz = opmula;
 inline constexpr auto &opmsub_rz = opmsub;
 #endif
 
-inline void abs(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
+inline void abs(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
     apply(v, dest, ft, [&](int i) { return v.vf[fs].w[i] & fp::kAbs; });
 }
-inline void move(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
+inline void move(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
     apply(v, dest, ft, [&](int i) { return v.vf[fs].w[i]; });
 }
-inline void mr32(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
+inline void mr32(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
     const Reg128 s = v.vf[fs];
     apply(v, dest, ft, [&](int i) { return s.w[(i + 1) & 3]; });
 }
-inline void ftoi_scalar(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
+inline void ftoi_scalar(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
     apply(v, dest, ft, [&](int i) { return fp::to_fixed(v.vf[fs].w[i], fraction); });
 }
 #if defined(PS2_VU_MACRO_SIMD) && defined(__aarch64__)
@@ -599,7 +606,7 @@ inline void ftoi_scalar(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int
 // truncates and saturates (0x7FFFFFFF, 0x80000000), as fp::to_fixed. A denormal gives 0. The magnitude is first cut at the
 // largest finite float, thus an exponent of 255 (a number on the VU, an infinity or a NaN on the A53) saturates. The fraction
 // is a constant in the generated code, thus the switch goes away. Test: tests/vu_macro_simd.cpp (part "ftoi").
-inline void ftoi(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
+inline void ftoi(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
     const simd::u4 x = simd::load(v.vf[fs]);
     const simd::u4 m = __builtin_elementwise_min(x & 0x7FFFFFFFu, simd::splat(0x7F7FFFFFu)) | (x & 0x80000000u);
     const float32x4_t f = (float32x4_t)m;
@@ -614,13 +621,13 @@ inline void ftoi(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fracti
     if (ft) v.vf[ft] = simd::to_reg(simd::sel(simd::dest_mask(dest), r, simd::load(v.vf[ft])));
 }
 #else
-inline void ftoi(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) { ftoi_scalar(v, dest, ft, fs, fraction); }
+inline void ftoi(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) { ftoi_scalar(v, dest, ft, fs, fraction); }
 #endif
-inline void itof(Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
+inline void itof(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs, int fraction) {
     apply(v, dest, ft, [&](int i) { return fp::from_fixed(v.vf[fs].sw[i], fraction); });
 }
 
-inline void clip(Vu0Regs &v, unsigned fs, unsigned ft) {
+inline void clip(PS2_NE Vu0Regs &v, unsigned fs, unsigned ft) {
     const std::int32_t w = fp::key(v.vf[ft].w[3] & fp::kAbs);
     std::uint32_t flags = 0;
     for (int i = 0; i < 3; ++i) {
@@ -631,24 +638,24 @@ inline void clip(Vu0Regs &v, unsigned fs, unsigned ft) {
     v.clip = ((v.clip << 6) | flags) & 0xFFFFFFu;
 }
 
-inline void div(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+inline void div(PS2_NE Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
     const fp::Result r = fp::div(s, t);
     v.q = r.value;
     v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
 }
-inline void sqrt(Vu0Regs &v, std::uint32_t t) { v.q = fp::sqrt(t); }
-inline void rsqrt(Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
+inline void sqrt(PS2_NE Vu0Regs &v, std::uint32_t t) { v.q = fp::sqrt(t); }
+inline void rsqrt(PS2_NE Vu0Regs &v, std::uint32_t s, std::uint32_t t) {
     const fp::Result r = fp::rsqrt(s, t);
     v.q = r.value;
     v.status = (v.status & ~0x30u) | (r.invalid ? 0x20u : 0u);
 }
 
-inline void mfir(Vu0Regs &v, unsigned dest, unsigned ft, unsigned is) {
+inline void mfir(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned is) {
     const std::uint32_t value = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(v.vi[is])));
     apply(v, dest, ft, [&](int) { return value; });
 }
 
-inline void set_vi(Vu0Regs &v, unsigned index, std::uint32_t value) {
+inline void set_vi(PS2_NE Vu0Regs &v, unsigned index, std::uint32_t value) {
     if (index) v.vi[index] = static_cast<std::uint16_t>(value);
 }
 

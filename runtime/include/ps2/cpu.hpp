@@ -1,5 +1,6 @@
 #pragma once
 
+#include "attr.hpp"
 #include <cstdint>
 
 namespace ps2 {

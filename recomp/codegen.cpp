@@ -213,7 +213,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
         lines.push_back(text.substr(a, b - a));
         a = b + 1;
     }
-    const std::string head = std::format("void {}(Cpu &c, std::uint32_t entry, std::uint32_t depth) {{", fn);
+    const std::string head = std::format("void {}(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{", fn);
     const auto fail = [&] { return group_macro_ops(text); };
     std::size_t h = 0;
     while (h < lines.size() && lines[h] != head) ++h;
@@ -277,12 +277,12 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
 
     std::string out;
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
-    out += std::format("__attribute__((cold, noinline)) static void {}_slow(Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
-    out += std::format("void {}(Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    out += std::format("__attribute__((cold, noinline)) static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
+    out += std::format("void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
     for (std::size_t i = h + 1; i <= s_end; ++i) out += lines[i] + '\n';
     out += hot;
     out += std::format("    return;\nslow_exit:\n    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n\n", fn);
-    out += std::format("static void {}_slow(Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    out += std::format("static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
     for (std::size_t i = h + 1; i < d; ++i) out += lines[i] + '\n';
     out += "    switch (entry) {\n";
     for (std::size_t k = 1; k <= number; ++k) out += std::format("    case {}u: goto S_{};\n", k, k);
@@ -450,7 +450,7 @@ private:
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
         for (std::size_t k = 0; k < dense.size(); ++k) out_ << (k % 32 ? " " : "\n    ") << dense[k] << ",";
         out_ << "\n};\n\n";
-        out_ << "void " << unit_name(u) << "(Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+        out_ << "void " << unit_name(u) << "(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
         if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
         out_ << "dispatch_entry:\n    switch (entry) {\n";
         for (const auto &[a, id] : ids_[u]) out_ << "    case " << id << "u: goto " << label(a) << ";\n";
@@ -1296,7 +1296,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         split.exits += generator.split().exits;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
-            header << "void " << r.function << "(ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+            header << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
             header << "extern const std::uint16_t " << r.table << "[];\n";
         }
         table << "const ps2::UnitInfo " << (t.relocatable || t.fixed_module ? t.prefix + "units" : "kUnits") << "[] = {\n";

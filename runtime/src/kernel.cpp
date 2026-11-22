@@ -926,12 +926,12 @@ const char *syscall_name(std::uint32_t n) {
 
 namespace ps2 {
 
-void syscall(Cpu &c, std::uint32_t pc) {
+void syscall(PS2_NE Cpu &c, std::uint32_t pc) {
     ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)
     kernel::handle_syscall(c, pc);
 }
 
-std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
+std::uint32_t mfc0(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t) {
     switch (reg) {
     case 9: return static_cast<std::uint32_t>(now());
     case 12: return c.cop0[12];
@@ -940,11 +940,11 @@ std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t) {
     }
 }
 
-void mtc0(Cpu &c, std::uint32_t reg, std::uint32_t value) {
+void mtc0(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value) {
     c.cop0[reg] = value;
 }
 
-std::uint32_t eret(Cpu &c) {
+std::uint32_t eret(PS2_NE Cpu &c) {
     std::uint32_t &status = c.cop0[12];
     if (status & 4u) {
         status &= ~4u;
@@ -954,7 +954,7 @@ std::uint32_t eret(Cpu &c) {
     return c.cop0[14];
 }
 
-void set_interrupts(Cpu &c, bool enabled) {
+void set_interrupts(PS2_NE Cpu &c, bool enabled) {
     c.cop0[12] = enabled ? (c.cop0[12] | 0x10000u) : (c.cop0[12] & ~0x10000u);
 }
 

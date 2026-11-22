@@ -1,5 +1,7 @@
 #pragma once
 
+#include "attr.hpp"
+
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -210,7 +212,7 @@ inline Value unpack(std::uint32_t x) {
     return {x & kSign, static_cast<int>(e), mantissa(x)};
 }
 
-inline std::uint32_t pack(std::uint32_t &fcr, const Value &v) {
+inline std::uint32_t pack(PS2_NE std::uint32_t &fcr, const Value &v) {
     if (!v.m || v.e <= 0) return v.sign;
     if (v.e > 255) {
         fcr |= kFlagOverflow;
@@ -264,24 +266,24 @@ inline Value negated(Value v) {
     return v;
 }
 
-inline std::uint32_t add(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t add(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     return pack(fcr, add_value(unpack(a), unpack(b)));
 }
-inline std::uint32_t sub(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t sub(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     return pack(fcr, add_value(unpack(a), negated(unpack(b))));
 }
-inline std::uint32_t mul(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t mul(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     return pack(fcr, mul_value(a, b));
 }
-inline std::uint32_t madd(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t madd(PS2_NE std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
     return pack(fcr, add_value(unpack(acc), mul_value(a, b)));
 }
-inline std::uint32_t msub(std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t msub(PS2_NE std::uint32_t &fcr, std::uint32_t acc, std::uint32_t a, std::uint32_t b) {
     return pack(fcr, add_value(unpack(acc), negated(mul_value(a, b))));
 }
 
 // Quotient of two non-zero numbers, rounded to nearest (ties to even).
-inline std::uint32_t divide(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t divide(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     const Value x = unpack(a), y = unpack(b);
     const std::uint64_t num = static_cast<std::uint64_t>(x.m) << 25;
     std::uint64_t q = num / y.m;
@@ -303,7 +305,7 @@ inline std::uint32_t divide(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b
     return pack(fcr, {(x.sign ^ y.sign), e, static_cast<std::uint32_t>(q)});
 }
 
-inline std::uint32_t div(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t div(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     a = flush(a);
     b = flush(b);
     const std::uint32_t sign = (a ^ b) & kSign;
@@ -316,7 +318,7 @@ inline std::uint32_t div(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
 }
 
 // Square root of the absolute value, rounded to nearest; a negative operand raises the invalid flag.
-inline std::uint32_t sqrt(std::uint32_t &fcr, std::uint32_t x) {
+inline std::uint32_t sqrt(PS2_NE std::uint32_t &fcr, std::uint32_t x) {
     if ((x & kSign) && exponent(x)) fcr |= kFlagInvalid;
     x = flush(x) & kAbs;
     if (!x) return 0;
@@ -336,7 +338,7 @@ inline std::uint32_t sqrt(std::uint32_t &fcr, std::uint32_t x) {
 
 // fs / sqrt(ft), as fs * (1 / sqrt(ft)) with the root and the reciprocal rounded to nearest and the product truncated
 // (this reproduces the last bit in every case of the hardware test; a quotient of the rounded root does not).
-inline std::uint32_t rsqrt(std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+inline std::uint32_t rsqrt(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     a = flush(a);
     b = flush(b);
     if (!(b & kAbs)) {

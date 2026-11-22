@@ -42,31 +42,31 @@ void add_modules(const ModuleInfo *modules, std::uint32_t count);
 // True when some module of a code window is in place (its checked words are what the memory holds now) where pc is.
 bool window_module_in_place(std::uint32_t pc);
 
-void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth);
-void call(Cpu &c, std::uint32_t target, std::uint32_t depth);
-void bad_entry(Cpu &c, std::uint32_t unit_base);
-bool preempt(Cpu &c);
+void dispatch(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);
+void call(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth);
+void bad_entry(PS2_NE Cpu &c, std::uint32_t unit_base);
+bool preempt(PS2_NE Cpu &c);
 
-void syscall(Cpu &c, std::uint32_t pc);
-void breakpoint(Cpu &c, std::uint32_t pc);
-void trap(Cpu &c, std::uint32_t pc);
-void stop(Cpu &c, std::uint32_t pc, const char *what);
-void probe(Cpu &c, std::uint32_t pc);
+void syscall(PS2_NE Cpu &c, std::uint32_t pc);
+void breakpoint(PS2_NE Cpu &c, std::uint32_t pc);
+void trap(PS2_NE Cpu &c, std::uint32_t pc);
+void stop(PS2_NE Cpu &c, std::uint32_t pc, const char *what);
+void probe(PS2_NE Cpu &c, std::uint32_t pc);
 
-std::uint32_t mfc0(Cpu &c, std::uint32_t reg, std::uint32_t sel);
-void mtc0(Cpu &c, std::uint32_t reg, std::uint32_t value);
-void set_interrupts(Cpu &c, bool enabled);
-std::uint32_t eret(Cpu &c);
-bool cpcond0(Cpu &c);
+std::uint32_t mfc0(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t sel);
+void mtc0(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value);
+void set_interrupts(PS2_NE Cpu &c, bool enabled);
+std::uint32_t eret(PS2_NE Cpu &c);
+bool cpcond0(PS2_NE Cpu &c);
 
-std::uint32_t cfc1(Cpu &c, std::uint32_t reg);
-void ctc1(Cpu &c, std::uint32_t reg, std::uint32_t value);
+std::uint32_t cfc1(PS2_NE Cpu &c, std::uint32_t reg);
+void ctc1(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value);
 
-std::uint32_t cfc2(Cpu &c, std::uint32_t reg);
-void ctc2(Cpu &c, std::uint32_t reg, std::uint32_t value);
-void vcallms(Cpu &c, std::uint32_t address);
-bool vu0_busy(Cpu &c);
-void vu0_wait(Cpu &c);
+std::uint32_t cfc2(PS2_NE Cpu &c, std::uint32_t reg);
+void ctc2(PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value);
+void vcallms(PS2_NE Cpu &c, std::uint32_t address);
+bool vu0_busy(PS2_NE Cpu &c);
+void vu0_wait(PS2_NE Cpu &c);
 std::uint8_t *vu0_data();
 
 inline void set32(Reg128 &r, std::uint32_t v) { r.sd[0] = static_cast<std::int32_t>(v); }

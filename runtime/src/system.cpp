@@ -597,7 +597,7 @@ std::uint64_t scheduled_at(int event) {
     return UINT64_MAX;
 }
 
-bool preempt(Cpu &c) {
+bool preempt(PS2_NE Cpu &c) {
     run_due_events();
     refill(c);
     return g_halted || g_state_request || g_state_operation.load(std::memory_order_relaxed) || kernel::must_unwind();

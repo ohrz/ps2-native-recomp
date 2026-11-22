@@ -1547,7 +1547,7 @@ void run_reference(int n, std::uint32_t address) {
 
 namespace ps2 {
 
-void vcallms(Cpu &, std::uint32_t address) { vu::run(0, address); }
+void vcallms(PS2_NE Cpu &, std::uint32_t address) { vu::run(0, address); }
 
 }
 

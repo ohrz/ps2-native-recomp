@@ -17,26 +17,26 @@ namespace ps2 {
 
 // X(return type, name, (parameters), (arguments))
 #define PS2_EE_LIVE_FUNCTIONS(X)                                                                                                \
-    X(void, call, (Cpu &c, std::uint32_t target, std::uint32_t depth), (c, target, depth))                                     \
-    X(void, bad_entry, (Cpu &c, std::uint32_t unit_base), (c, unit_base))                                                      \
-    X(bool, preempt, (Cpu &c), (c))                                                                                            \
-    X(void, syscall, (Cpu &c, std::uint32_t pc), (c, pc))                                                                      \
-    X(void, breakpoint, (Cpu &c, std::uint32_t pc), (c, pc))                                                                   \
-    X(void, trap, (Cpu &c, std::uint32_t pc), (c, pc))                                                                         \
-    X(void, stop, (Cpu &c, std::uint32_t pc, const char *what), (c, pc, what))                                                 \
-    X(void, probe, (Cpu &c, std::uint32_t pc), (c, pc))                                                                        \
-    X(std::uint32_t, mfc0, (Cpu &c, std::uint32_t reg, std::uint32_t sel), (c, reg, sel))                                      \
-    X(void, mtc0, (Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
-    X(void, set_interrupts, (Cpu &c, bool enabled), (c, enabled))                                                              \
-    X(std::uint32_t, eret, (Cpu &c), (c))                                                                                      \
-    X(bool, cpcond0, (Cpu &c), (c))                                                                                            \
-    X(std::uint32_t, cfc1, (Cpu &c, std::uint32_t reg), (c, reg))                                                              \
-    X(void, ctc1, (Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
-    X(std::uint32_t, cfc2, (Cpu &c, std::uint32_t reg), (c, reg))                                                              \
-    X(void, ctc2, (Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
-    X(void, vcallms, (Cpu &c, std::uint32_t address), (c, address))                                                            \
-    X(bool, vu0_busy, (Cpu &c), (c))                                                                                           \
-    X(void, vu0_wait, (Cpu &c), (c))                                                                                           \
+    X(void, call, (PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth), (c, target, depth))                                     \
+    X(void, bad_entry, (PS2_NE Cpu &c, std::uint32_t unit_base), (c, unit_base))                                                      \
+    X(bool, preempt, (PS2_NE Cpu &c), (c))                                                                                            \
+    X(void, syscall, (PS2_NE Cpu &c, std::uint32_t pc), (c, pc))                                                                      \
+    X(void, breakpoint, (PS2_NE Cpu &c, std::uint32_t pc), (c, pc))                                                                   \
+    X(void, trap, (PS2_NE Cpu &c, std::uint32_t pc), (c, pc))                                                                         \
+    X(void, stop, (PS2_NE Cpu &c, std::uint32_t pc, const char *what), (c, pc, what))                                                 \
+    X(void, probe, (PS2_NE Cpu &c, std::uint32_t pc), (c, pc))                                                                        \
+    X(std::uint32_t, mfc0, (PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t sel), (c, reg, sel))                                      \
+    X(void, mtc0, (PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
+    X(void, set_interrupts, (PS2_NE Cpu &c, bool enabled), (c, enabled))                                                              \
+    X(std::uint32_t, eret, (PS2_NE Cpu &c), (c))                                                                                      \
+    X(bool, cpcond0, (PS2_NE Cpu &c), (c))                                                                                            \
+    X(std::uint32_t, cfc1, (PS2_NE Cpu &c, std::uint32_t reg), (c, reg))                                                              \
+    X(void, ctc1, (PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
+    X(std::uint32_t, cfc2, (PS2_NE Cpu &c, std::uint32_t reg), (c, reg))                                                              \
+    X(void, ctc2, (PS2_NE Cpu &c, std::uint32_t reg, std::uint32_t value), (c, reg, value))                                           \
+    X(void, vcallms, (PS2_NE Cpu &c, std::uint32_t address), (c, address))                                                            \
+    X(bool, vu0_busy, (PS2_NE Cpu &c), (c))                                                                                           \
+    X(void, vu0_wait, (PS2_NE Cpu &c), (c))                                                                                           \
     X(std::uint8_t *, vu0_data, (), ())                                                                                        \
     X(std::uint32_t, mfperf, (Cpu &c, std::uint32_t spec), (c, spec))                                                          \
     X(void, mtperf, (Cpu &c, std::uint32_t spec, std::uint32_t value), (c, spec, value))                                       \
@@ -59,7 +59,7 @@ struct EeLiveHost {
     std::uint8_t *spr;
     bool watch_on;                   // the write watch (memory.hpp), copied when the library is loaded
     std::uint32_t watch_base, watch_end;
-    void (*dispatch)(Cpu &c, std::uint32_t entry, std::uint32_t depth);
+    void (*dispatch)(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);
 #define X(R, name, params, args) R(*name) params;
     PS2_EE_LIVE_FUNCTIONS(X)
 #undef X
@@ -76,7 +76,7 @@ std::uint8_t *g_live_ram = nullptr;
 std::uint8_t *g_live_spr = nullptr;
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
-void dispatch(Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::musttail]] return g_ee_host->dispatch(c, entry, depth); }
+void dispatch(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::musttail]] return g_ee_host->dispatch(c, entry, depth); }
 #define X(R, name, params, args) \
     R name params { return g_ee_host->name args; }
 PS2_EE_LIVE_FUNCTIONS(X)

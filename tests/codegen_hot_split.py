@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
     assert found, report
     guards, exits = int(found.group(1)), int(found.group(2))
     text = (work / 'split' / 'unit_0000.cpp').read_text()
-    at = text.index('\nvoid unit_0000(Cpu &__restrict c, ')
+    at = text.index('\nvoid unit_0000(PS2_NE Cpu &__restrict c, ')
     end = text.index('slow_exit:', at)
     hot, slow = text[at:end], text[text.index('static void unit_0000_slow(', end):]
     assert guards + exits == accesses, f'{guards} guards and {exits} exits for {accesses} accesses'
