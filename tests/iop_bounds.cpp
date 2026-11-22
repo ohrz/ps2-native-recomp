@@ -8,6 +8,7 @@
 #include "iop/iop.hpp"
 #include "iop/kernel.hpp"
 #include "iop/sif.hpp"
+#include "iop/thread.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/memory.hpp"
 
@@ -18,6 +19,16 @@
 #include <vector>
 
 namespace {
+// PS2_IOP_THREAD=1: the IOP job runs on the IOP thread as in the run loop of system.cpp (launch, join, then the SIF pump)
+void run_iop(std::uint64_t ee_cycles) {
+    if (!ps2::iop::async::enabled()) {
+        ps2::iop::run(ee_cycles);
+        return;
+    }
+    ps2::iop::async::launch(ee_cycles);
+    ps2::iop::async::join();
+    ps2::sif::pump();
+}
 namespace iop = ps2::iop;
 namespace kernel = ps2::iop::kernel;
 constexpr std::uint32_t kIop = iop::kRamSize, kEe = ps2::kRamSize;
@@ -120,7 +131,7 @@ int main() {
             check(op >> 26 == iop::kHleOpcode, "import links to an HLE function");
             g_hle[kLibraries[t].name][kLibraries[t].functions[i]] = op & 0x03FFFFFFu;
         }
-    iop::run(8192);  // finish the module's start thread
+    run_iop(8192);  // finish the module's start thread
     mark_padding();
 
     // ---- sysclib: good calls do what they did ----
@@ -210,7 +221,7 @@ int main() {
     std::memcpy(iop::g_ram + 0x180000, good.data(), good.size());
     ee_put32(kArgs, 0x180000); ee_put32(kRecv, 0x12345678u);
     ee_call(0x80000006u, 6, kArgs, 0x200, kRecv, 8);
-    for (int i = 0; i < 50 && ee_get32(kRecv) == 0x12345678u; ++i) iop::run(1'000'000);
+    for (int i = 0; i < 50 && ee_get32(kRecv) == 0x12345678u; ++i) run_iop(1'000'000);
     check(static_cast<std::int32_t>(ee_get32(kRecv)) > 0, "a good module handed over from memory still loads");
 
     // ---- the fileio read and the cdvdfsv read to EE memory, with sizes of 4 GiB / 4 G sectors (8 TB asked of the host) ----
@@ -226,12 +237,12 @@ int main() {
     check(seconds_since(t0) < 1.0 && padding_intact(), "a fileio read of 4 GiB is cut to EE memory");
     ee_put32(kArgs, 0); ee_put32(kArgs + 4, 0xFFFFFFFFu); ee_put32(kArgs + 8, 0x1F00000);
     ee_call(0x80000595u, 1, kArgs, 0x10, kRecv, 4);
-    for (int i = 0; i < 50; ++i) iop::run(4'000'000);
+    for (int i = 0; i < 50; ++i) run_iop(4'000'000);
     check(padding_intact() && ps2::g_ram[0x1F00000] == 0x5E, "a cdvdfsv read of 4 G sectors is cut at the end of EE memory");
 
     // ---- the last ones write over the whole IOP memory (the module and the stacks), so nothing runs on the IOP after them ----
     check(call("cdvdman", 6, {0, 0xFFFFFFFFu, 0x10000, 0}) == 1, "sceCdRead of 4 G sectors starts");
-    for (int i = 0; i < 200 && call("cdvdman", 28, {}) != 0x0Au; ++i) iop::run(4'000'000);
+    for (int i = 0; i < 200 && call("cdvdman", 28, {}) != 0x0Au; ++i) run_iop(4'000'000);
     check(call("cdvdman", 28, {}) == 0x0Au, "sceCdRead of 4 G sectors is cut to 2 MiB and finishes");
     check(padding_intact() && iop::g_ram[0x10000] == 0x5E, "sceCdRead of 4 G sectors stays inside IOP memory");
     t0 = std::chrono::steady_clock::now();

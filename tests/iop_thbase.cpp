@@ -4,6 +4,8 @@
 // 45 ReferThreadRunStatus, 46 GetThreadStackFreeSize, 47 GetThreadmanIdList, and SuspendThread/ResumeThread (29, 31) with their
 // real behaviour. Build: ninja ps2thbasetest, run build/.../ps2thbasetest (prints "thbase: 0 failed").
 #include "iop/kernel.hpp"
+#include "iop/thread.hpp"
+#include "iop/sif.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -70,7 +72,17 @@ std::uint32_t stub_address(const std::vector<unsigned> &list, unsigned index, st
     return g_base + table_at + 0x14 + static_cast<std::uint32_t>(it - list.begin()) * 8;
 }
 int status(int id) { return kernel::thread(id)->status; }
-void run() { iop::run(65536); }
+// PS2_IOP_THREAD=1: the IOP job runs on the IOP thread as in the run loop of system.cpp (launch, join, then the SIF pump)
+void run_iop(std::uint64_t ee_cycles) {
+    if (!ps2::iop::async::enabled()) {
+        ps2::iop::run(ee_cycles);
+        return;
+    }
+    ps2::iop::async::launch(ee_cycles);
+    ps2::iop::async::join();
+    ps2::sif::pump();
+}
+void run() { run_iop(65536); }
 
 // ids written by GetThreadmanIdList
 std::vector<int> id_list(int type, std::uint32_t *count = nullptr) {

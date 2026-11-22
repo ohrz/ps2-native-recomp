@@ -1,5 +1,7 @@
 // No game data: exercise the real SIFCMD imports through a synthetic IOP module.
 #include "iop/kernel.hpp"
+#include "iop/thread.hpp"
+#include "iop/sif.hpp"
 #include "ps2/memory.hpp"
 
 #include <cstdio>
@@ -7,6 +9,16 @@
 #include <vector>
 
 namespace {
+// PS2_IOP_THREAD=1: the IOP job runs on the IOP thread as in the run loop of system.cpp (launch, join, then the SIF pump)
+void run_iop(std::uint64_t ee_cycles) {
+    if (!ps2::iop::async::enabled()) {
+        ps2::iop::run(ee_cycles);
+        return;
+    }
+    ps2::iop::async::launch(ee_cycles);
+    ps2::iop::async::join();
+    ps2::sif::pump();
+}
 int failed = 0;
 void check(bool ok, const char *message) {
     if (!ok) { ++failed; std::fprintf(stderr, "FAIL: %s\n", message); }
@@ -39,7 +51,7 @@ int main() {
     check(id > 0, "synthetic IOP module loads");
     if (id <= 0) return 1;
     const auto base = kernel::modules().at(id).base;
-    iop::run(8192); // finish the synthetic module's start thread
+    run_iop(8192); // finish the synthetic module's start thread
     constexpr std::uint32_t packet = 0x18000, payload = 0x18100, stack = 0x18200, dest = 0x100000;
     int calls = 0;
     const auto callback = kernel::hle_stub([&](iop::Cpu &c) {
@@ -63,10 +75,10 @@ int main() {
             check(c.r[2] != 0, "send returns a successful DMA identifier");
             check(ps2::ld32(dest) == 0xAABBCCDDu, "send copies the extra payload");
             check(calls == before, "completion is deferred until after send returns");
-            iop::run(8192);
+            run_iop(8192);
             const int expected = before + (which >= 2 && with_callback ? 1 : 0);
             check(calls == expected, "only Intr variants invoke a non-null callback");
-            iop::run(8192);
+            run_iop(8192);
             check(calls == expected, "completion runs exactly once");
         }
     }
