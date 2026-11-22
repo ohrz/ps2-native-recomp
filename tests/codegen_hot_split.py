@@ -155,6 +155,8 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
         assert hot_inline.replace('PS2_HOT_INLINE ', '') == hot_budget, 'the inline pass changed more than the marks'
         return hot_inline
     hot_all = inline('inline_all', '--hot-inline', 'all')
+    assert '#define PS2_HOT_INLINE_HELPERS 1' in (work / 'inline_all' / 'units.hpp').read_text(), 'units.hpp has no helper switch'
+    assert 'PS2_HOT_INLINE_HELPERS' not in (work / 'budget' / 'units.hpp').read_text(), 'units.hpp without the option changed'
     for op in ('c.f[0] = fp::ee::add(', 'c.f[3] = fp::ee::mul(', 'vu::add_rz(c.vu0, ', 'vu::mul_rz(c.vu0, '):
         assert 'PS2_HOT_INLINE ' + op in hot_all, f'{op} has no mark'
     assert hot_all.count('PS2_HOT_INLINE ') == 4, 'only the four operations get a mark'

@@ -1542,7 +1542,10 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     // A live library (options.live_stamp, runtime/src/ee_live.cpp) is compiled against the live variant of the runtime headers: the
     // runner's functions are reached through a table (ps2/ee_live_abi.hpp), defined once in table.cpp.
     const bool live = options.live_stamp != 0;
-    header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << "#include \"ps2/generated.hpp\"\n\nnamespace gen {\n";
+    // --hot-inline: the helpers of the inline operations get always_inline in the units only (PS2_INLINE_HELPER, attr.hpp)
+    const bool hot_inline = options.hot_split && (options.hot_inline_all || !options.hot_inline.empty());
+    header << "#pragma once\n\n" << (live ? "#define PS2_LIVE_EE 1\n" : "") << (hot_inline ? "#define PS2_HOT_INLINE_HELPERS 1\n" : "")
+           << "#include \"ps2/generated.hpp\"\n\nnamespace gen {\n";
     if (live) table << "#define PS2_LIVE_EE 1\n#define PS2_LIVE_EE_DEFINE 1\n#include \"ps2/ee_live_abi.hpp\"\n";
     table << "#include \"units.hpp\"\n\nnamespace gen {\n\n";
     std::size_t written = 0, main_units = 0, module_count = 0;
