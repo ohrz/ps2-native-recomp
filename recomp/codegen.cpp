@@ -141,7 +141,7 @@ std::string group_macro_ops(const std::string &text) {
 // the same result the second time (a condition without a call, a link register that gets a constant). For each other
 // line the hot function leaves before the line.
 struct SplitCount {
-    std::size_t guards = 0, exits = 0;
+    std::size_t guards = 0, exits = 0, grouped = 0;
 };
 
 namespace {
@@ -203,9 +203,124 @@ bool has_access(const std::string &line) {
     return std::regex_search(line, tok);
 }
 
+
+// One guard for a group of accesses (CodegenOptions::guard_groups, option --guard-groups of eerecomp).
+// Reason: a function of a game reads and writes many fields through the same pointer. Each access of the hot function
+// has its own guard, thus about one of ten instructions of the hot code is a guard.
+// A group is a sequence of accesses that have the same base register and constant offsets. Between the first and the
+// last access of a group there is no label, no branch, no call that gets the Cpu and no write of the base register.
+// Thus all accesses of the group run if the first access runs. The first access (PS2_HOT_G, PS2_HOT_ST_G) has the
+// guard for the address range of the group. The other accesses (PS2_HOT_N, PS2_HOT_ST_N) have no guard.
+// If one address of the group is not in the RAM or the scratchpad, the hot function leaves at the first access. The
+// slow function then does all accesses of the group, thus the result is the same.
+std::string group_guards(const std::string &hot, SplitCount &count) {
+    struct Access {
+        std::size_t line, pos, len;
+        long lo, hi, off;
+        bool store, mask;
+        std::string addr, number;
+    };
+    static const std::regex acc(
+        R"(\b(hld|hst)(8|16|32|64|128)\((PS2_HOT|PS2_HOT_ST)\((\(c\.r\[(\d+)\]\.w\[0\](?: \+ (\d+)u)?\)( & ~15u)?), (\d+)u\))");
+    static const std::regex write(R"(c\.r\[(\d+)\](?:\.\w+\[\d\])? (?:[-+|&^]|<<|>>)?= |c\.r\[(\d+)\](?=[,);]))");
+    static const std::regex cpu_call(R"(\(c[,)])");
+    constexpr long kMaxSpan = 4000;  // much less than the scratchpad (16 KiB): the guard tests the two ends of the range
+
+    std::vector<std::string> lines;
+    for (std::size_t a = 0; a < hot.size();) {
+        std::size_t b = hot.find('\n', a);
+        if (b == std::string::npos) b = hot.size();
+        lines.push_back(hot.substr(a, b - a));
+        a = b + 1;
+    }
+    std::map<int, std::vector<Access>> open;
+    std::vector<std::vector<std::pair<Access, std::string>>> edits(lines.size());
+    const auto span = [](const std::vector<Access> &g) {
+        long lo = g[0].lo, hi = g[0].hi;
+        for (const Access &a : g) lo = std::min(lo, a.lo), hi = std::max(hi, a.hi);
+        // the head gives the address after its mask: this can be 15 bytes below the address of the base and the offset
+        return std::pair<long, long>(lo, hi - lo + (g[0].mask ? 15 : 0));
+    };
+    const auto close = [&](int base) {
+        const auto it = open.find(base);
+        if (it == open.end()) return;
+        const std::vector<Access> &g = it->second;
+        if (g.size() > 1) {
+            const auto [lo, size] = span(g);
+            for (std::size_t i = 0; i < g.size(); ++i) {
+                const Access &a = g[i];
+                const std::string name = a.store ? "PS2_HOT_ST" : "PS2_HOT";
+                edits[a.line].push_back(
+                    {a, i == 0 ? std::format("{}_G({}, {}u, {}u, {}u)", name, a.addr, static_cast<std::uint32_t>(lo - a.off), size, a.number)
+                               : std::format("{}_N({}, {}u)", name, a.addr, a.number)});
+            }
+            count.grouped += g.size() - 1;
+        }
+        open.erase(it);
+    };
+    const auto close_all = [&] {
+        while (!open.empty()) close(open.begin()->first);
+    };
+    for (std::size_t n = 0; n < lines.size(); ++n) {
+        const std::string &l = lines[n];
+        if (!l.starts_with("    ") || l.find("_RZ(") != std::string::npos || l.find("fpcr") != std::string::npos) {
+            close_all();
+            continue;
+        }
+        std::size_t cut = std::string::npos;
+        for (const char *word : {"if (", "goto ", "return", "while (", "for (", "do {", "switch ("}) cut = std::min(cut, l.find(word));
+        const std::size_t end = std::min(cut, l.size());
+        for (std::size_t s0 = 0; s0 < end;) {
+            const std::size_t s1 = std::min(l.find(';', s0), end);
+            const auto first = l.begin() + static_cast<std::ptrdiff_t>(s0), last = l.begin() + static_cast<std::ptrdiff_t>(s1);
+            bool store = false;
+            for (std::sregex_iterator it(first, last, acc), none; it != none; ++it) {
+                const std::smatch &m = *it;
+                Access a;
+                a.line = n;
+                a.pos = s0 + static_cast<std::size_t>(m.position(3));
+                a.len = static_cast<std::size_t>(m.position(0) + m.length(0) - m.position(3));
+                a.store = m[1].str() == "hst";
+                a.mask = m[7].matched;
+                a.addr = m[4].str();
+                a.number = m[8].str();
+                const std::uint32_t raw = m[6].matched ? static_cast<std::uint32_t>(std::stoul(m[6].str())) : 0u;
+                a.off = static_cast<std::int32_t>(raw);
+                const long bytes = std::stol(m[2].str()) / 8;
+                a.lo = a.mask ? a.off - 15 : a.off;
+                a.hi = a.mask ? a.off + 15 : a.off + bytes - 1;
+                store = store || a.store;
+                const int base = std::stoi(m[5].str());
+                if (const auto g = open.find(base); g != open.end()) {
+                    std::vector<Access> test = g->second;
+                    test.push_back(a);
+                    if (span(test).second > kMaxSpan) close(base);
+                }
+                open[base].push_back(a);
+            }
+            // a store gives its register as a value. Each other statement can write a register that it names.
+            if (!store)
+                for (std::sregex_iterator it(first, last, write), none; it != none; ++it)
+                    close(std::stoi((*it)[1].matched ? (*it)[1].str() : (*it)[2].str()));
+            if (std::regex_search(first, last, cpu_call)) close_all();
+            s0 = s1 + 1;
+        }
+        if (cut != std::string::npos) close_all();
+    }
+    close_all();
+    std::string out;
+    for (std::size_t n = 0; n < lines.size(); ++n) {
+        std::string l = lines[n];
+        std::sort(edits[n].begin(), edits[n].end(), [](const auto &a, const auto &b) { return a.first.pos > b.first.pos; });
+        for (const auto &[a, text] : edits[n]) l.replace(a.pos, a.len, text);
+        out += l + '\n';
+    }
+    return out;
 }
 
-std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count) {
+}
+
+std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count, bool groups) {
     std::vector<std::string> lines;
     for (std::size_t a = 0; a < text.size();) {
         std::size_t b = text.find('\n', a);
@@ -274,6 +389,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
 
     // the macro groups of the hot function: the guard of an access in a group sets the old FPCR before it leaves
     hot = group_macro_ops(hot);
+    if (groups) hot = group_guards(hot, count);
 
     std::string out;
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
@@ -506,7 +622,7 @@ private:
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
         write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)),
-                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_) : group_macro_ops(out_.str()));
+                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_.guard_groups) : group_macro_ops(out_.str()));
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
@@ -1294,6 +1410,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         written += rows.size();
         split.guards += generator.split().guards;
         split.exits += generator.split().exits;
+        split.grouped += generator.split().grouped;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
             header << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
@@ -1356,6 +1473,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     }
     if (!options.quiet && options.hot_split)
         std::printf("hot split: %zu accesses with a guard, %zu lines that leave the hot function\n", split.guards, split.exits);
+    if (!options.quiet && options.guard_groups) std::printf("guard groups: %zu accesses without an own guard\n", split.grouped);
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }
 

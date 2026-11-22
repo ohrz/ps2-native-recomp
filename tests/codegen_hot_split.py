@@ -3,6 +3,7 @@
 
 The hot function has a guard at each memory access and no call of a slow path. It leaves with a tail call to the slow
 function, which starts again at the access. Without the option the output does not change.
+With --guard-groups, the accesses of a straight sequence that have the same base register get one guard.
 No game data is used by this fixture.
 """
 from pathlib import Path
@@ -94,7 +95,23 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
     for number in range(1, guards + 1):
         assert f', {number}u)' in hot and f'case {number}u: goto S_{number};' in slow, f'access {number} has no slow entry'
     assert '[[clang::musttail]] return unit_0000_slow(c, entry, depth);' in text, 'no tail call to the slow function'
-    for out in ('plain', 'split'):
+    # one guard for a group of accesses: the accesses through a0 from 100000 to the delay slot of the branch at 100048
+    report = translate(work, 'groups', '--hot-split', '--guard-groups')
+    found = re.search(r'guard groups: (\d+) accesses without an own guard', report)
+    assert found, report
+    grouped = int(found.group(1))
+    text = (work / 'groups' / 'unit_0000.cpp').read_text()
+    at = text.index('\nvoid unit_0000(PS2_NE Cpu &__restrict c, ')
+    end = text.index('slow_exit:', at)
+    hot_groups, slow_groups = text[at:end], text[text.index('static void unit_0000_slow(', end):]
+    assert grouped == 10, f'{grouped} accesses in groups, 10 expected'
+    assert len(re.findall(r'PS2_HOT(_ST)?_N\(', hot_groups)) == grouped, 'the report and the hot function do not agree'
+    assert len(re.findall(r'PS2_HOT(_ST)?_G\(', hot_groups)) == 1, 'one group expected'
+    # the range of the group: 0(a0) to the last byte of the store at 88(a0)
+    assert 'hld32(PS2_HOT_G((c.r[4].w[0]), 0u, 91u, 1u))' in hot_groups, 'the first access does not have the range of the group'
+    assert hot_groups.count('PS2_HOT') == guards, 'the group pass changed the number of the accesses'
+    assert slow_groups == slow, 'the group pass changed the slow function'
+    for out in ('plain', 'split', 'groups'):
         subprocess.run([compiler, '-std=c++20', '-fsyntax-only', '-Werror', '-I' + str(root / 'runtime/include'),
                         '-I' + str(work / out), *map(str, (work / out).glob('*.cpp'))], check=True)
 print(f'Hot split regression passed ({guards} guards)')

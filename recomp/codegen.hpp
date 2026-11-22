@@ -34,6 +34,9 @@ struct CodegenOptions {
     // Each unit becomes a hot function and a slow function (eerecomp --hot-split, see split_hot_slow in codegen.cpp).
     // Needs clang or gcc (statement expressions).
     bool hot_split = false;
+    // The accesses of a hot function that have the same base register get one guard (eerecomp --guard-groups, see
+    // group_guards in codegen.cpp). Needs hot_split.
+    bool guard_groups = false;
 };
 
 struct Translation {
