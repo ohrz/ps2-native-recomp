@@ -515,8 +515,8 @@ inline std::uint64_t fpcr_on() { return 0; }
 inline void fpcr_off(std::uint64_t) {}
 #endif
 inline void ld128_rz(std::uint64_t old, std::uint32_t a, Reg128 &out) {
-    if (auto *p = fast<std::uint8_t>(a)) [[likely]] {
-        std::memcpy(&out, p, 16);
+    if (fast_ok(a)) [[likely]] {
+        std::memcpy(&out, host<std::uint8_t>(a), 16);
         return;
     }
     fpcr_off(old);
@@ -525,8 +525,8 @@ inline void ld128_rz(std::uint64_t old, std::uint32_t a, Reg128 &out) {
 }
 inline void st128_rz(std::uint64_t old, std::uint32_t a, const Reg128 &v) {
     if (!g_watch_on) [[likely]]
-        if (auto *p = fast<std::uint8_t>(a)) [[likely]] {
-            std::memcpy(p, &v, 16);
+        if (fast_ok(a)) [[likely]] {
+            std::memcpy(host<std::uint8_t>(a), &v, 16);
             return;
         }
     fpcr_off(old);

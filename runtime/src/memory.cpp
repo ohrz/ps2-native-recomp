@@ -8,10 +8,39 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(PS2_RAM_HOST)
+#include <cerrno>
+#include <sys/mman.h>
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#endif
+
 namespace ps2 {
 
+#if defined(PS2_RAM_HOST)
+// PS2_RAM_HOST (memory.hpp): the RAM and the scratchpad are maps at fixed host addresses. The map is made before the
+// static initializers of the program. PS2_RAM_HUGE=0: no request for huge pages for the RAM.
+namespace {
+__attribute__((constructor(101))) void map_ram() {
+    const auto map = [](std::uintptr_t at, std::size_t size, const char *name) {
+        void *p = mmap(reinterpret_cast<void *>(at), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == reinterpret_cast<void *>(at)) return;
+        std::fprintf(stderr, "[memory] PS2_RAM_HOST: no map for the %s at 0x%llx (%s). An address below vm.mmap_min_addr needs root, and the program must not be at this address (link option -Ttext-segment)\n",
+                     name, static_cast<unsigned long long>(at), p == MAP_FAILED ? std::strerror(errno) : "the address is in use");
+        std::_Exit(1);
+    };
+    const std::uintptr_t base = static_cast<std::uintptr_t>(PS2_RAM_HOST);
+    map(base, kRamSize + 4096, "RAM");   // the RAM and the 64 bytes after it
+    map(base + kScratchpadBase, kScratchpadSize, "scratchpad");
+    const char *huge = std::getenv("PS2_RAM_HUGE");
+    if (!huge || huge[0] != '0') madvise(reinterpret_cast<void *>(base), kRamSize, MADV_HUGEPAGE);
+}
+}
+#else
 alignas(64) std::uint8_t g_ram[kRamSize + 64];
 alignas(64) std::uint8_t g_spr[kScratchpadSize];
+#endif
 alignas(64) std::uint8_t g_vu0_code[4096];
 alignas(64) std::uint8_t g_vu0_mem[4096];
 alignas(64) std::uint8_t g_vu1_code[16384];

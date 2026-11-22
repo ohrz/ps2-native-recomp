@@ -19,8 +19,14 @@ extern std::uint8_t *g_live_spr;
 #define PS2_RAM g_live_ram
 #define PS2_SPR g_live_spr
 #else
+#if defined(PS2_RAM_HOST)
+// The RAM and the scratchpad are maps at fixed host addresses (host() below, memory.cpp makes the maps).
+inline std::uint8_t *const g_ram = reinterpret_cast<std::uint8_t *>(static_cast<std::uintptr_t>(PS2_RAM_HOST));
+inline std::uint8_t *const g_spr = reinterpret_cast<std::uint8_t *>(static_cast<std::uintptr_t>(PS2_RAM_HOST) + kScratchpadBase);
+#else
 extern std::uint8_t g_ram[];
 extern std::uint8_t g_spr[];
+#endif
 #define PS2_RAM g_ram
 #define PS2_SPR g_spr
 #endif
@@ -59,11 +65,26 @@ void slow_st32(std::uint32_t a, std::uint32_t v);
 void slow_st64(std::uint32_t a, std::uint64_t v);
 void slow_st128(std::uint32_t a, const Reg128 &v);
 
+// The fast path of an access: the address is in the first 32 MiB of the RAM or in the scratchpad.
+inline bool fast_ok(std::uint32_t a) {
+    if (a < kRamSize) [[likely]] return true;
+    return (a >> 14) == (kScratchpadBase >> 14);
+}
+
+// The host address of a guest address that has a fast path (fast_ok).
+// PS2_RAM_HOST=<address>: the RAM is a map at this host address and the scratchpad a map at this address +
+// kScratchpadBase (memory.cpp). Then the host address is the guest address plus a constant, and the compiled code
+// needs no address of an array. With PS2_RAM_HOST=0 the guest address is the host address. The guest address 0 is then
+// the host address 0: thus the access functions ask fast_ok() and do not compare a host address with nullptr, and
+// the build needs -fno-delete-null-pointer-checks.
 template <typename T>
-inline T *fast(std::uint32_t a) {
+inline T *host(std::uint32_t a) {
+#if defined(PS2_RAM_HOST) && !defined(PS2_LIVE_EE)
+    return reinterpret_cast<T *>(static_cast<std::uintptr_t>(PS2_RAM_HOST) + a);
+#else
     if (a < kRamSize) [[likely]] return reinterpret_cast<T *>(PS2_RAM + a);
-    if ((a >> 14) == (kScratchpadBase >> 14)) return reinterpret_cast<T *>(PS2_SPR + (a & (kScratchpadSize - 1)));
-    return nullptr;
+    return reinterpret_cast<T *>(PS2_SPR + (a & (kScratchpadSize - 1)));
+#endif
 }
 
 template <typename T>
@@ -77,57 +98,57 @@ template <typename T>
 inline void store(void *p, T v) { std::memcpy(p, &v, sizeof v); }
 
 inline std::uint8_t ld8(std::uint32_t a) {
-    if (auto *p = fast<std::uint8_t>(a)) return *p;
+    if (fast_ok(a)) return *host<std::uint8_t>(a);
     return slow_ld8(a);
 }
 
 inline std::uint16_t ld16(std::uint32_t a) {
-    if (auto *p = fast<std::uint8_t>(a)) return load<std::uint16_t>(p);
+    if (fast_ok(a)) return load<std::uint16_t>(host<std::uint8_t>(a));
     return slow_ld16(a);
 }
 
 inline std::uint32_t ld32(std::uint32_t a) {
-    if (auto *p = fast<std::uint8_t>(a)) return load<std::uint32_t>(p);
+    if (fast_ok(a)) return load<std::uint32_t>(host<std::uint8_t>(a));
     return slow_ld32(a);
 }
 
 inline std::uint64_t ld64(std::uint32_t a) {
-    if (auto *p = fast<std::uint8_t>(a)) return load<std::uint64_t>(p);
+    if (fast_ok(a)) return load<std::uint64_t>(host<std::uint8_t>(a));
     return slow_ld64(a);
 }
 
 inline void ld128(std::uint32_t a, Reg128 &out) {
-    if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(&out, p, 16); return; }
+    if (fast_ok(a)) { std::memcpy(&out, host<std::uint8_t>(a), 16); return; }
     slow_ld128(a, out);
 }
 
 inline void st8(std::uint32_t a, std::uint8_t v) {
     watched<std::uint8_t>(a, v);
-    if (auto *p = fast<std::uint8_t>(a)) { *p = v; return; }
+    if (fast_ok(a)) { *host<std::uint8_t>(a) = v; return; }
     slow_st8(a, v);
 }
 
 inline void st16(std::uint32_t a, std::uint16_t v) {
     watched<std::uint16_t>(a, v);
-    if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
+    if (fast_ok(a)) { store(host<std::uint8_t>(a), v); return; }
     slow_st16(a, v);
 }
 
 inline void st32(std::uint32_t a, std::uint32_t v) {
     watched<std::uint32_t>(a, v);
-    if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
+    if (fast_ok(a)) { store(host<std::uint8_t>(a), v); return; }
     slow_st32(a, v);
 }
 
 inline void st64(std::uint32_t a, std::uint64_t v) {
     watched<std::uint32_t>(a, static_cast<std::uint32_t>(v));
-    if (auto *p = fast<std::uint8_t>(a)) { store(p, v); return; }
+    if (fast_ok(a)) { store(host<std::uint8_t>(a), v); return; }
     slow_st64(a, v);
 }
 
 inline void st128(std::uint32_t a, const Reg128 &v) {
     watched<std::uint32_t>(a, v.w[0]);
-    if (auto *p = fast<std::uint8_t>(a)) { std::memcpy(p, &v, 16); return; }
+    if (fast_ok(a)) { std::memcpy(host<std::uint8_t>(a), &v, 16); return; }
     slow_st128(a, v);
 }
 
@@ -219,11 +240,16 @@ inline void hsdl(const Reg128 &rt, HotAddr h) { store(h.p, sdl_mem(rt, h.a, load
 inline void hsdr(const Reg128 &rt, HotAddr h) { store(h.p, sdr_mem(rt, h.a, load<std::uint64_t>(h.p))); }
 
 #define PS2_HOT_LEAVE(k) { entry = (k); goto slow_exit; }
-#define PS2_HOT(a, k) ({ std::uint8_t *const ps2_p = ps2::fast<std::uint8_t>(a); if (ps2_p == nullptr) [[unlikely]] PS2_HOT_LEAVE(k) ps2_p; })
-#define PS2_HOT_ST(a, k) ({ std::uint8_t *const ps2_p = ps2::fast<std::uint8_t>(a); if (ps2_p == nullptr || ps2::watch_on()) [[unlikely]] PS2_HOT_LEAVE(k) ps2_p; })
-#define PS2_HOT_U(a, m, k) ({ const std::uint32_t ps2_a = (a); std::uint8_t *const ps2_p = ps2::fast<std::uint8_t>(ps2_a & ~(m)); if (ps2_p == nullptr) [[unlikely]] PS2_HOT_LEAVE(k) ps2::HotAddr{ps2_a, ps2_p}; })
-#define PS2_HOT_UST(a, m, k) ({ const std::uint32_t ps2_a = (a); std::uint8_t *const ps2_p = ps2::fast<std::uint8_t>(ps2_a & ~(m)); if (ps2_p == nullptr || ps2::watch_on()) [[unlikely]] PS2_HOT_LEAVE(k) ps2::HotAddr{ps2_a, ps2_p}; })
-#define PS2_HOT_RZ(a, k) ({ std::uint8_t *const ps2_p = ps2::fast<std::uint8_t>(a); if (ps2_p == nullptr) [[unlikely]] { vu::fpcr_off(fpcr_old); PS2_HOT_LEAVE(k) } ps2_p; })
-#define PS2_HOT_ST_RZ(a, k) ({ std::uint8_t *const ps2_p = ps2::fast<std::uint8_t>(a); if (ps2_p == nullptr || ps2::watch_on()) [[unlikely]] { vu::fpcr_off(fpcr_old); PS2_HOT_LEAVE(k) } ps2_p; })
+// The two tests of a guard are in the macro, not in an inline function: a profile (PGO) counts the branches of an inline
+// function for all its calls together. Then the scratchpad test is not cold at any access, and the compiler puts it
+// between the hot instructions. In the macro each access has its own counters.
+#define PS2_HOT_MISS(g, k) if ((g) >= ps2::kRamSize) [[unlikely]] { if (((g) >> 14) != (ps2::kScratchpadBase >> 14)) PS2_HOT_LEAVE(k) }
+#define PS2_HOT_MISS_ST(g, k) if ((g) >= ps2::kRamSize || ps2::watch_on()) [[unlikely]] { if (ps2::watch_on() || ((g) >> 14) != (ps2::kScratchpadBase >> 14)) PS2_HOT_LEAVE(k) }
+#define PS2_HOT(a, k) ({ const std::uint32_t ps2_g = (a); PS2_HOT_MISS(ps2_g, k) ps2::host<std::uint8_t>(ps2_g); })
+#define PS2_HOT_ST(a, k) ({ const std::uint32_t ps2_g = (a); PS2_HOT_MISS_ST(ps2_g, k) ps2::host<std::uint8_t>(ps2_g); })
+#define PS2_HOT_U(a, m, k) ({ const std::uint32_t ps2_a = (a), ps2_g = ps2_a & ~(m); PS2_HOT_MISS(ps2_g, k) ps2::HotAddr{ps2_a, ps2::host<std::uint8_t>(ps2_g)}; })
+#define PS2_HOT_UST(a, m, k) ({ const std::uint32_t ps2_a = (a), ps2_g = ps2_a & ~(m); PS2_HOT_MISS_ST(ps2_g, k) ps2::HotAddr{ps2_a, ps2::host<std::uint8_t>(ps2_g)}; })
+#define PS2_HOT_RZ(a, k) ({ const std::uint32_t ps2_g = (a); if (ps2_g >= ps2::kRamSize) [[unlikely]] { if ((ps2_g >> 14) != (ps2::kScratchpadBase >> 14)) { vu::fpcr_off(fpcr_old); PS2_HOT_LEAVE(k) } } ps2::host<std::uint8_t>(ps2_g); })
+#define PS2_HOT_ST_RZ(a, k) ({ const std::uint32_t ps2_g = (a); if (ps2_g >= ps2::kRamSize || ps2::watch_on()) [[unlikely]] { if (ps2::watch_on() || (ps2_g >> 14) != (ps2::kScratchpadBase >> 14)) { vu::fpcr_off(fpcr_old); PS2_HOT_LEAVE(k) } } ps2::host<std::uint8_t>(ps2_g); })
 
 }
