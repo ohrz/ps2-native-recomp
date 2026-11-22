@@ -4,6 +4,7 @@
 #include "iop.hpp"
 #include "io.hpp"
 #include "kernel.hpp"
+#include "thread.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
@@ -223,7 +224,8 @@ T ee_read(std::uint32_t a) {
 void send(const void *packet, std::uint32_t size) {
     const auto *bytes = static_cast<const std::uint8_t *>(packet);
     g_outgoing.emplace_back(bytes, bytes + size);
-    pump();
+    // PS2_IOP_THREAD: the IOP thread does not write EE memory. The packet waits for the next pump of the EE thread (sync_iop).
+    if (!iop::async::on_iop_thread()) pump();
 }
 
 Rend make_rend(const Header &h, std::uint32_t record, std::uint32_t packet, std::uint32_t rpc, std::uint32_t client, std::uint32_t command) {
@@ -563,8 +565,7 @@ void finish_request(iop::Cpu &c, iop::kernel::Thread &t) {
     }
     if (call.recv && result && call.recv_size) {
         const std::uint32_t n = fit_copy("SIF RPC reply", call.recv, result, (std::uint64_t{call.recv_size} + 3u) & ~std::uint64_t{3});
-        std::memcpy(g_ram + (call.recv & (kRamSize - 1)), iop::ram_ptr(result), n);
-        watch_span(call.recv, n, "sif:rpc_finish");
+        iop::async::ee_write(call.recv & (kRamSize - 1), iop::ram_ptr(result), n, "sif:rpc_finish");
     }
     reply_call(call);
 }
@@ -635,8 +636,7 @@ void install_iop_side() {
                              iop::read32(src), iop::read32(src + 4), iop::read32(src + 8), iop::read32(src + 12));
             }
             const std::uint32_t n = fit_copy("sceSifSetDma", dst, src, size);
-            std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), n);
-            watch_span(dst, n, "sif:iop_dma");
+            iop::async::ee_write(dst & (kRamSize - 1), iop::ram_ptr(src), n, "sif:iop_dma");
         }
         c.r[2] = g_iop_dma_id++;
         if (callback) iop::kernel::schedule(iop::kernel::now() + 32, iop::kernel::Job{iop::kernel::kJobSifDmaCallback, callback, data});
@@ -666,8 +666,7 @@ void install_iop_side() {
         const std::uint32_t size = fit_copy("sceSifSendCmd packet", 0, packet, arg(c, 2));
         if (extra) {
             const std::uint32_t n = fit_copy("sceSifSendCmd data", dst, src, extra);
-            std::memcpy(g_ram + (dst & (kRamSize - 1)), iop::ram_ptr(src), n);
-            watch_span(dst, n, "sif:send_cmd");
+            iop::async::ee_write(dst & (kRamSize - 1), iop::ram_ptr(src), n, "sif:send_cmd");
         }
         std::vector<std::uint8_t> bytes(size);
         std::memcpy(bytes.data(), iop::ram_ptr(packet), size);
@@ -724,8 +723,7 @@ void install_iop_side() {
                              fn, c.r[31], client, iop::read32(client + 36), send_ptr, destination, send_size,
                              words[0], words[1], words[2], words[3]);
             }
-            std::memcpy(g_ram + ee_destination, iop::ram_ptr(send_ptr), send_size);
-            watch_span(destination, send_size, "sif:iop_rpc_send");
+            iop::async::ee_write(ee_destination, iop::ram_ptr(send_ptr), send_size, "sif:iop_rpc_send");
         }
         std::uint32_t record_id = 0;
         const std::uint32_t packet_addr = begin_iop_rpc_packet(client, !rmode && recv_size ? recv : 0, record_id);
@@ -835,7 +833,10 @@ void install_iop_side() {
     def("sifcmd", 23, "sceSifGetOtherData", [](iop::Cpu &c) {
         const std::uint32_t src = arg(c, 1), dst = arg(c, 2), size = arg(c, 3);
         iop::watch_copy("sceSifGetOtherData", dst, src, size, c.r[31]);
-        std::memcpy(iop::ram_ptr(dst), g_ram + (src & (kRamSize - 1)), fit_copy("sceSifGetOtherData", src, dst, size));
+        // A read of EE memory: on the IOP thread (PS2_IOP_THREAD) it waits for the next join of the EE thread.
+        iop::async::on_ee([src, dst, size] {
+            std::memcpy(iop::ram_ptr(dst), g_ram + (src & (kRamSize - 1)), fit_copy("sceSifGetOtherData", src, dst, size));
+        });
         c.r[2] = 0;
     });
     def("sifcmd", 24, "sceSifRemoveRpc", [](iop::Cpu &c) {
@@ -966,8 +967,9 @@ void install_servers() {
             const std::string margs = ee_bytes(args + 8 + 252, std::min<std::uint32_t>(arg_len, 252));
             std::fprintf(stderr, "[loadfile] %s\n", path.c_str());
             const std::int32_t id = iop::load_module(path, margs, [ret](int module, int result) {
-                store<std::int32_t>(g_ram + ret, module);
-                store<std::int32_t>(g_ram + ret + 4, result);
+                // The start thread of the module ends on the IOP side (on the IOP thread with PS2_IOP_THREAD).
+                const std::int32_t words[2] = {module, result};
+                iop::async::ee_write(ret, words, sizeof words, nullptr);
                 complete_call(0x80000006u);
             });
             if (id < 0) {
@@ -1014,8 +1016,9 @@ void install_servers() {
             const std::uint32_t size = static_cast<std::uint32_t>(std::min(whole, room));
             std::fprintf(stderr, "[loadfile] buffer at 0x%X, %u bytes\n", ptr, size);
             const std::int32_t id = size ? iop::load_module_buffer(std::vector<std::uint8_t>(elf, elf + size), "buffer", margs, [ret](int module, int result) {
-                store<std::int32_t>(g_ram + ret, module);
-                store<std::int32_t>(g_ram + ret + 4, result);
+                // The start thread of the module ends on the IOP side (on the IOP thread with PS2_IOP_THREAD).
+                const std::int32_t words[2] = {module, result};
+                iop::async::ee_write(ret, words, sizeof words, nullptr);
                 complete_call(0x80000006u);
             }) : -1;
             if (id < 0) {
@@ -1166,7 +1169,7 @@ std::uint32_t get_reg(std::uint32_t reg) {
     case 1: return g_mainaddr;
     case 2: return kCmdBuffer;
     case 3: return g_msflag;
-    case 4: return g_smflag;
+    case 4: iop::async::join(true); return g_smflag;  // the IOP writes SMFLAG (sceSifSetSMFlag)
     case 0x80000000u: return 0;
     case 0x80000002u: return 1;
     default: return 0;
@@ -1179,6 +1182,7 @@ void set_reg(std::uint32_t reg, std::uint32_t value) {
 }
 
 std::uint32_t set_dma(std::uint32_t transfers, std::uint32_t count) {
+    iop::async::join(true);
     if (!count) count = 1;
     std::uint64_t bytes = 0;
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -1210,6 +1214,7 @@ std::uint32_t set_dma(std::uint32_t transfers, std::uint32_t count) {
 int dma_stat(std::uint32_t id) { return id + 1 == g_ee_dma_id && now() < g_ee_dma_done ? 0 : -1; }
 
 void packet_processed() {
+    iop::async::join(true);
     g_processed = true;
     pump();
 }

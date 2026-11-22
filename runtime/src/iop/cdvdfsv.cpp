@@ -1,5 +1,6 @@
 #include "kernel.hpp"
 #include "sif.hpp"
+#include "thread.hpp"
 
 #include "ps2/disc.hpp"
 #include "ps2/memory.hpp"
@@ -61,8 +62,8 @@ void read_to_ee(std::uint32_t sector, std::uint32_t count, std::uint32_t dst) {
     std::vector<std::uint8_t> data(static_cast<std::size_t>(count) * disc::kSector);
     disc::read(sector, count, data.data());
     const std::uint32_t at = dst & (ps2::kRamSize - 1);
-    std::memcpy(ps2::g_ram + at, data.data(), std::min<std::size_t>(data.size(), ps2::kRamSize - at));
-    ps2::watch_span(at, static_cast<std::uint32_t>(std::min<std::size_t>(data.size(), ps2::kRamSize - at)), "cdvd:read");
+    // a job of the IOP kernel: on the IOP thread (PS2_IOP_THREAD) the bytes go to EE memory at the next join of the EE thread
+    async::ee_write(at, data.data(), static_cast<std::uint32_t>(std::min<std::size_t>(data.size(), ps2::kRamSize - at)), "cdvd:read");
 }
 
 }
