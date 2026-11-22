@@ -24,8 +24,11 @@
 // unit function. Then the PGO estimate of the block frequencies does not decide the inlining of these operations.
 // Clang inlines such a call before it optimizes the callee. Thus a helper in the body of an operation must have
 // PS2_INLINE_HELPER. Without it, the helper stays a call in the unit function.
+// Without PS2_VU_MACRO_INLINE the VU0 operations are noinline (vu.hpp). The statement attribute then wins, and Clang
+// gives the warning -Wignored-attributes for each call. The pragma stops this warning from the first mark to the end of
+// the generated unit.
 #if defined(__clang__) && __clang_major__ >= 16
-#define PS2_HOT_INLINE [[clang::always_inline]]
+#define PS2_HOT_INLINE _Pragma("clang diagnostic ignored \"-Wignored-attributes\"") [[clang::always_inline]]
 #else
 #define PS2_HOT_INLINE
 #endif
