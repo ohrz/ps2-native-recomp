@@ -4,6 +4,8 @@
 The hot function has a guard at each memory access and no call of a slow path. It leaves with a tail call to the slow
 function, which starts again at the access. Without the option the output does not change.
 With --guard-groups, the accesses of a straight sequence that have the same base register get one guard.
+With --group-base, the other accesses of a group use the 64-bit host address of the group (tests/hot_group_base.py
+runs these guards).
 With --local-budget, the hot function keeps the budget in a local variable and gives it to the Cpu at each exit and call.
 With --hot-inline, the VU0 macro operations and the FPU operations of the listed hot segments get PS2_HOT_INLINE.
 No game data is used by this fixture.
@@ -119,6 +121,21 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
     assert 'hld32(PS2_HOT_G((c.r[4].w[0]), 0u, 91u, 1u))' in hot_groups, 'the first access does not have the range of the group'
     assert hot_groups.count('PS2_HOT') == guards, 'the group pass changed the number of the accesses'
     assert slow_groups == slow, 'the group pass changed the slow function'
+    # the base form of the group: the same group, the other accesses use the variable ps2_gb4 and a constant
+    report = translate(work, 'base', '--hot-split', '--guard-groups', '--group-base')
+    found = re.search(r'group base: (\d+) accesses with the 64-bit address of the group', report)
+    assert found and int(found.group(1)) == grouped, report
+    text = (work / 'base' / 'unit_0000.cpp').read_text()
+    at = text.index('\nvoid unit_0000(PS2_NE Cpu &__restrict c, ')
+    end = text.index('slow_exit:', at)
+    hot_base, slow_base = text[at:end], text[text.index('static void unit_0000_slow(', end):]
+    assert slow_base == slow, 'the base form changed the slow function'
+    assert '\n    std::uintptr_t ps2_gb4 = 0;\n' in hot_base, 'the hot function does not declare the variable of the group'
+    assert 'hld32(PS2_HOT_GB((c.r[4].w[0]), 0u, 91u, 1u, ps2_gb4, (c.r[4].w[0]), ps2_gb4))' in hot_base, 'the first access of the group'
+    assert len(re.findall(r'PS2_HOT(_ST)?_NB\(', hot_base)) == grouped, 'the other accesses of the group'
+    assert 'hld128(PS2_HOT_NB(((ps2_gb4 & ps2::kHotLine) + 32u), ' in hot_base, 'the aligned access at 32(a0)'
+    assert hot_base.count('PS2_HOT') == guards, 'the base form changed the number of the accesses'
+    assert 'ps2_gb' not in (work / 'groups' / 'unit_0000.cpp').read_text(), 'the groups without --group-base changed'
     # the budget in a local variable of the hot function: the Cpu gets it before each return and each call with the Cpu
     report = translate(work, 'budget', '--hot-split', '--guard-groups', '--local-budget')
     found = re.search(r'local budget: (\d+) hot functions, (\d+) calls with a copy of the budget', report)
@@ -164,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
     assert inline('inline_list', '--hot-inline', str(work / 'hot.txt')) == hot_all, 'the list does not mark the segment'
     (work / 'cold.txt').write_text('L_0010006C 1\nL_00100000 0\n')
     assert 'PS2_HOT_INLINE' not in inline('inline_cold', '--hot-inline', str(work / 'cold.txt')), 'a segment without a key has a mark'
-    for out in ('plain', 'split', 'groups', 'budget', 'inline_all'):
+    for out in ('plain', 'split', 'groups', 'base', 'budget', 'inline_all'):
         subprocess.run([compiler, '-std=c++20', '-fsyntax-only', '-Werror', '-I' + str(root / 'runtime/include'),
                         '-I' + str(work / out), *map(str, (work / out).glob('*.cpp'))], check=True)
 print(f'Hot split regression passed ({guards} guards)')

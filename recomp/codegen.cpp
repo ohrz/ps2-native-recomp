@@ -142,7 +142,7 @@ std::string group_macro_ops(const std::string &text) {
 // the same result the second time (a condition without a call, a link register that gets a constant). For each other
 // line the hot function leaves before the line.
 struct SplitCount {
-    std::size_t guards = 0, exits = 0, grouped = 0;
+    std::size_t guards = 0, exits = 0, grouped = 0, based = 0;
     std::size_t budget_units = 0, budget_calls = 0;
     std::size_t inlined = 0;
 };
@@ -216,9 +216,18 @@ bool has_access(const std::string &line) {
 // guard for the address range of the group. The other accesses (PS2_HOT_N, PS2_HOT_ST_N) have no guard.
 // If one address of the group is not in the RAM or the scratchpad, the hot function leaves at the first access. The
 // slow function then does all accesses of the group, thus the result is the same.
-std::string group_guards(const std::string &hot, SplitCount &count) {
+// With base (CodegenOptions::group_base, option --group-base) the first access (PS2_HOT_GB, PS2_HOT_ST_GB) also writes
+// the host address of the reference address to the local variable ps2_gb<register>. The reference address is the base
+// register plus the lowest offset of the group. The other accesses (PS2_HOT_NB, PS2_HOT_ST_NB) use this variable plus
+// a constant that is not negative. Reason: each guest address is 32 bits, thus without the variable each access needs
+// its own 32-bit add before the host access. The guard of the group passes only if all addresses of the group are in
+// the RAM or in one window of the scratchpad, without an overflow at 2^32. There the host address is linear (host() in
+// memory.hpp). An aligned access (& ~15u) uses the variable with the low 4 bits set to 0, if the distance to the
+// reference address is a multiple of 16. The RAM and the scratchpad start at a multiple of 16 on the host.
+// The registers of the variables go to "bases". split_hot_slow declares the variables at the start of the hot function.
+std::string group_guards(const std::string &hot, SplitCount &count, bool base, std::set<int> &bases) {
     struct Access {
-        std::size_t line, pos, len;
+        std::size_t line, pos, len, stmt;
         long lo, hi, off;
         bool store, mask;
         std::string addr, number;
@@ -244,20 +253,45 @@ std::string group_guards(const std::string &hot, SplitCount &count) {
         // the head gives the address after its mask: this can be 15 bytes below the address of the base and the offset
         return std::pair<long, long>(lo, hi - lo + (g[0].mask ? 15 : 0));
     };
-    const auto close = [&](int base) {
-        const auto it = open.find(base);
+    const auto close = [&](int base_reg) {
+        const auto it = open.find(base_reg);
         if (it == open.end()) return;
         const std::vector<Access> &g = it->second;
         if (g.size() > 1) {
             const auto [lo, size] = span(g);
+            // the base form needs the first access in a statement before the other accesses (order of evaluation)
+            bool based = base;
+            for (std::size_t i = 1; i < g.size(); ++i) based = based && (g[i].line != g[0].line || g[i].stmt != g[0].stmt);
+            long ref = g[0].off;
+            for (const Access &a : g) ref = std::min(ref, a.off);
+            const std::string var = std::format("ps2_gb{}", base_reg);
+            const auto pointer = [&](const Access &a) {
+                const long delta = a.off - ref;
+                const std::string plus = delta ? std::format(" + {}u", delta) : "";
+                if (!a.mask) return var + plus;
+                if (delta % 16 == 0) return std::format("(({} & ps2::kHotLine){})", var, plus);
+                return std::format("(({}{}) & ps2::kHotLine)", var, plus);
+            };
             for (std::size_t i = 0; i < g.size(); ++i) {
                 const Access &a = g[i];
                 const std::string name = a.store ? "PS2_HOT_ST" : "PS2_HOT";
-                edits[a.line].push_back(
-                    {a, i == 0 ? std::format("{}_G({}, {}u, {}u, {}u)", name, a.addr, static_cast<std::uint32_t>(lo - a.off), size, a.number)
-                               : std::format("{}_N({}, {}u)", name, a.addr, a.number)});
+                const std::string d = std::format("{}u", static_cast<std::uint32_t>(lo - a.off));
+                std::string text;
+                if (!based)
+                    text = i == 0 ? std::format("{}_G({}, {}, {}u, {}u)", name, a.addr, d, size, a.number)
+                                  : std::format("{}_N({}, {}u)", name, a.addr, a.number);
+                else if (i == 0)
+                    text = std::format("{}_GB({}, {}, {}u, {}u, {}, (c.r[{}].w[0]{}), {})", name, a.addr, d, size, a.number, var,
+                                       base_reg, ref ? std::format(" + {}u", static_cast<std::uint32_t>(ref)) : "", pointer(a));
+                else
+                    text = std::format("{}_NB({}, {}u)", name, pointer(a), a.number);
+                edits[a.line].push_back({a, text});
             }
             count.grouped += g.size() - 1;
+            if (based) {
+                count.based += g.size() - 1;
+                bases.insert(base_reg);
+            }
         }
         open.erase(it);
     };
@@ -281,6 +315,7 @@ std::string group_guards(const std::string &hot, SplitCount &count) {
                 const std::smatch &m = *it;
                 Access a;
                 a.line = n;
+                a.stmt = s0;
                 a.pos = s0 + static_cast<std::size_t>(m.position(3));
                 a.len = static_cast<std::size_t>(m.position(0) + m.length(0) - m.position(3));
                 a.store = m[1].str() == "hst";
@@ -293,13 +328,13 @@ std::string group_guards(const std::string &hot, SplitCount &count) {
                 a.lo = a.mask ? a.off - 15 : a.off;
                 a.hi = a.mask ? a.off + 15 : a.off + bytes - 1;
                 store = store || a.store;
-                const int base = std::stoi(m[5].str());
-                if (const auto g = open.find(base); g != open.end()) {
+                const int reg = std::stoi(m[5].str());
+                if (const auto g = open.find(reg); g != open.end()) {
                     std::vector<Access> test = g->second;
                     test.push_back(a);
-                    if (span(test).second > kMaxSpan) close(base);
+                    if (span(test).second > kMaxSpan) close(reg);
                 }
-                open[base].push_back(a);
+                open[reg].push_back(a);
             }
             // a store gives its register as a value. Each other statement can write a register that it names.
             if (!store)
@@ -522,13 +557,19 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
 
     // the macro groups of the hot function: the guard of an access in a group sets the old FPCR before it leaves
     hot = group_macro_ops(hot);
-    if (groups) hot = group_guards(hot, count);
+    std::set<int> bases;
+    if (groups) hot = group_guards(hot, count, options.group_base, bases);
     if (options.hot_inline_all || !options.hot_inline.empty()) hot = hot_inline(hot, options.hot_inline, options.hot_inline_all, count.inlined);
 
     std::string out;
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
     out += std::format("__attribute__((cold, noinline)) static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
     out += std::format("void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    if (!bases.empty()) {
+        std::string list;
+        for (const int r : bases) list += std::format("{}ps2_gb{} = 0", list.empty() ? "" : ", ", r);
+        out += "    std::uintptr_t " + list + ";\n";
+    }
     std::string body;
     for (std::size_t i = h + 1; i <= s_end; ++i) body += lines[i] + '\n';
     body += hot + "    return;\n";
@@ -1558,6 +1599,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         split.guards += generator.split().guards;
         split.exits += generator.split().exits;
         split.grouped += generator.split().grouped;
+        split.based += generator.split().based;
         split.budget_units += generator.split().budget_units;
         split.budget_calls += generator.split().budget_calls;
         split.inlined += generator.split().inlined;
@@ -1624,6 +1666,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     if (!options.quiet && options.hot_split)
         std::printf("hot split: %zu accesses with a guard, %zu lines that leave the hot function\n", split.guards, split.exits);
     if (!options.quiet && options.guard_groups) std::printf("guard groups: %zu accesses without an own guard\n", split.grouped);
+    if (!options.quiet && options.group_base) std::printf("group base: %zu accesses with the 64-bit address of the group\n", split.based);
     if (!options.quiet && options.local_budget)
         std::printf("local budget: %zu hot functions, %zu calls with a copy of the budget\n", split.budget_units, split.budget_calls);
     if (!options.quiet && (options.hot_inline_all || !options.hot_inline.empty()))

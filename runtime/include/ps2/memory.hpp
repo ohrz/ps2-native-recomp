@@ -261,6 +261,18 @@ constexpr std::uint32_t hot_never(std::uint32_t) { return 0u; }
 #define PS2_HOT_ST_G(a, d, s, k) ({ const std::uint32_t ps2_g = (a), ps2_l = ps2_g + (d); if (ps2_l >= ps2::kRamSize - (s) || ps2::watch_on()) [[unlikely]] { if (ps2::watch_on() || PS2_HOT_OUT(ps2_l, s) != 0u) PS2_HOT_LEAVE(k) } ps2::host<std::uint8_t>(ps2_g); })
 #define PS2_HOT_N(a, k) ({ const std::uint32_t ps2_g = (a); if (ps2::hot_never(ps2_g) >= 1u) [[unlikely]] { if (ps2::hot_never(ps2_g) != 0u) PS2_HOT_LEAVE(k) } ps2::host<std::uint8_t>(ps2_g); })
 #define PS2_HOT_ST_N(a, k) ({ const std::uint32_t ps2_g = (a); if (ps2::hot_never(ps2_g) >= 1u || ps2::hot_never(ps2_g)) [[unlikely]] { if (ps2::hot_never(ps2_g) || ps2::hot_never(ps2_g) != 0u) PS2_HOT_LEAVE(k) } ps2::host<std::uint8_t>(ps2_g); })
+// The base form of a group (eerecomp --group-base, group_guards in recomp/codegen.cpp).
+// PS2_HOT_GB and PS2_HOT_ST_GB: the first access. The guard is the same as in PS2_HOT_G. Then the macro writes the host
+// address of the reference address r to the local variable gb, and gives the host address p (an expression of gb).
+// PS2_HOT_NB and PS2_HOT_ST_NB: the other accesses. p is gb plus a constant, thus the compiler can use the register of
+// gb with an offset. The guard of the group makes sure that all addresses of the group are in a range where the host
+// address is linear. kHotLine sets the low 4 bits of a host address to 0 (an aligned access of 16 bytes).
+// The statements and compare operations are the same as in the macros of the group above (profile hash).
+inline constexpr std::uintptr_t kHotLine = ~std::uintptr_t{15};
+#define PS2_HOT_GB(a, d, s, k, gb, r, p) ({ const std::uint32_t ps2_g = (a), ps2_l = ps2_g + (d); if (ps2_l >= ps2::kRamSize - (s)) [[unlikely]] { if (PS2_HOT_OUT(ps2_l, s) != 0u) PS2_HOT_LEAVE(k) } gb = reinterpret_cast<std::uintptr_t>(ps2::host<std::uint8_t>(r)); reinterpret_cast<std::uint8_t *>(p); })
+#define PS2_HOT_ST_GB(a, d, s, k, gb, r, p) ({ const std::uint32_t ps2_g = (a), ps2_l = ps2_g + (d); if (ps2_l >= ps2::kRamSize - (s) || ps2::watch_on()) [[unlikely]] { if (ps2::watch_on() || PS2_HOT_OUT(ps2_l, s) != 0u) PS2_HOT_LEAVE(k) } gb = reinterpret_cast<std::uintptr_t>(ps2::host<std::uint8_t>(r)); reinterpret_cast<std::uint8_t *>(p); })
+#define PS2_HOT_NB(p, k) ({ if (ps2::hot_never(0u) >= 1u) [[unlikely]] { if (ps2::hot_never(0u) != 0u) PS2_HOT_LEAVE(k) } reinterpret_cast<std::uint8_t *>(p); })
+#define PS2_HOT_ST_NB(p, k) ({ if (ps2::hot_never(0u) >= 1u || ps2::hot_never(0u)) [[unlikely]] { if (ps2::hot_never(0u) || ps2::hot_never(0u) != 0u) PS2_HOT_LEAVE(k) } reinterpret_cast<std::uint8_t *>(p); })
 #define PS2_HOT_U(a, m, k) ({ const std::uint32_t ps2_a = (a), ps2_g = ps2_a & ~(m); PS2_HOT_MISS(ps2_g, k) ps2::HotAddr{ps2_a, ps2::host<std::uint8_t>(ps2_g)}; })
 #define PS2_HOT_UST(a, m, k) ({ const std::uint32_t ps2_a = (a), ps2_g = ps2_a & ~(m); PS2_HOT_MISS_ST(ps2_g, k) ps2::HotAddr{ps2_a, ps2::host<std::uint8_t>(ps2_g)}; })
 #define PS2_HOT_RZ(a, k) ({ const std::uint32_t ps2_g = (a); if (ps2_g >= ps2::kRamSize) [[unlikely]] { if ((ps2_g >> 14) != (ps2::kScratchpadBase >> 14)) { vu::fpcr_off(fpcr_old); PS2_HOT_LEAVE(k) } } ps2::host<std::uint8_t>(ps2_g); })
