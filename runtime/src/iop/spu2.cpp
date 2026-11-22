@@ -592,16 +592,31 @@ void run_reverb(Core &k, std::uint64_t step_base, const std::int32_t (*in)[2], s
         for (unsigned n = 0; n < kBatch; ++n) out[n][0] = out[n][1] = 0;
         return;
     }
+    // Each cell is 'offset' words away from where the step is: the offsets are used modulo the size of the ring. They are
+    // the same for all steps of the batch, thus the divisions are done once here and a step needs only subtractions.
     std::uint32_t address[22];
-    for (unsigned i = 0; i < 22; ++i) address[i] = reg32(kRevAddress + i * 4);
+    for (unsigned i = 0; i < 22; ++i) address[i] = static_cast<std::uint32_t>(reg32(kRevAddress + i * 4) % size);
+    // the all-pass filters read the cell that is the filter length (in words) back from the cell they write. The sum is
+    // a 32-bit offset, as it was before the divisions moved here.
+    const auto back = [&](unsigned dst, unsigned length) {
+        const std::uint32_t full = reg32(kRevAddress + dst * 4), len = reg32(kRevAddress + length * 4);
+        return static_cast<std::uint32_t>(static_cast<std::uint32_t>(full + size - len % size) % size);
+    };
+    const std::uint32_t back1[2] = {back(kApf1LDst, kApf1Size), back(kApf1RDst, kApf1Size)}, back2[2] = {back(kApf2LDst, kApf2Size), back(kApf2RDst, kApf2Size)};
     const std::uint16_t *vol = &k.regs[kRevVolume >> 1];
-    for (unsigned t = 0; t < kBatch / 2; ++t) {
-        const std::uint64_t at = (step_base + t) % size;
-        // a cell of the ring, 'offset' words away from where this step is (a step further on, the same cell is one nearer to the writer)
-        const auto cell = [&](std::uint32_t offset, int adjust = 0) -> std::uint16_t & { return g_ram[start + (at + offset + size + adjust) % size]; };
+    std::uint64_t at = step_base % size;
+    for (unsigned t = 0; t < kBatch / 2; ++t, at = at + 1 == size ? 0 : at + 1) {
+        // a cell of the ring, 'offset' (less than size) words away from where this step is; 'before' is one word less (a step
+        // further on, the same cell is one nearer to the writer)
+        const auto cell = [&](std::uint32_t offset, bool before = false) -> std::uint16_t & {
+            std::uint64_t x = at + offset + (before ? size - 1 : 0);
+            if (x >= size) x -= size;
+            if (x >= size) x -= size;
+            return g_ram[start + x];
+        };
         const std::int32_t in_l = mul15((in[t * 2][0] + in[t * 2 + 1][0]) / 2, vol[kVolInL]), in_r = mul15((in[t * 2][1] + in[t * 2 + 1][1]) / 2, vol[kVolInR]);
         const auto reflect = [&](std::int32_t input, std::uint32_t source, std::uint32_t target) {
-            const std::int32_t before = static_cast<std::int16_t>(cell(target, -1));
+            const std::int32_t before = static_cast<std::int16_t>(cell(target, true));
             const std::int32_t sum = input + mul15(static_cast<std::int16_t>(cell(source)), vol[kVolWall]) - before;
             cell(target) = static_cast<std::uint16_t>(clamp16(mul15(sum, vol[kVolIir]) + before));
         };
@@ -609,22 +624,21 @@ void run_reverb(Core &k, std::uint64_t step_base, const std::int32_t (*in)[2], s
         reflect(in_r, address[kSameRSrc], address[kSameRDst]);
         reflect(in_l, address[kDiffRSrc], address[kDiffLDst]);
         reflect(in_r, address[kDiffLSrc], address[kDiffRDst]);
-        const auto side = [&](unsigned c1, unsigned c2, unsigned c3, unsigned c4, unsigned apf1, unsigned apf2) {
+        const auto side = [&](unsigned c1, unsigned c2, unsigned c3, unsigned c4, unsigned apf1, unsigned apf2, int s) {
             std::int32_t o = mul15(static_cast<std::int16_t>(cell(address[c1])), vol[kVolComb1]) + mul15(static_cast<std::int16_t>(cell(address[c2])), vol[kVolComb2]) +
                              mul15(static_cast<std::int16_t>(cell(address[c3])), vol[kVolComb3]) + mul15(static_cast<std::int16_t>(cell(address[c4])), vol[kVolComb4]);
             o = clamp16(o);
-            const std::uint32_t back1 = address[kApf1Size], back2 = address[kApf2Size];
-            const std::int32_t d1 = static_cast<std::int16_t>(cell(address[apf1] + size - back1 % size));
+            const std::int32_t d1 = static_cast<std::int16_t>(cell(back1[s]));
             o = clamp16(o - mul15(d1, vol[kVolApf1]));
             cell(address[apf1]) = static_cast<std::uint16_t>(o);
             o = clamp16(mul15(o, vol[kVolApf1]) + d1);
-            const std::int32_t d2 = static_cast<std::int16_t>(cell(address[apf2] + size - back2 % size));
+            const std::int32_t d2 = static_cast<std::int16_t>(cell(back2[s]));
             o = clamp16(o - mul15(d2, vol[kVolApf2]));
             cell(address[apf2]) = static_cast<std::uint16_t>(o);
             return clamp16(mul15(o, vol[kVolApf2]) + d2);
         };
-        const std::int32_t left = side(kComb1L, kComb2L, kComb3L, kComb4L, kApf1LDst, kApf2LDst);
-        const std::int32_t right = side(kComb1R, kComb2R, kComb3R, kComb4R, kApf1RDst, kApf2RDst);
+        const std::int32_t left = side(kComb1L, kComb2L, kComb3L, kComb4L, kApf1LDst, kApf2LDst, 0);
+        const std::int32_t right = side(kComb1R, kComb2R, kComb3R, kComb4R, kApf1RDst, kApf2RDst, 1);
         // two output samples for one step: halfway from the last step's result, then the new one
         out[t * 2][0] = (last[0] + left) / 2;
         out[t * 2][1] = (last[1] + right) / 2;
