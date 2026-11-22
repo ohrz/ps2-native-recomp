@@ -43,14 +43,41 @@ struct Envelope {
     std::int32_t level = 0;
 
     void step(int rate, bool decrease, bool exponential) {
-        const int shift = rate >> 2;
-        int cycles = 1 << std::max(0, shift - 11);
-        if (exponential && !decrease && level > 0x6000) cycles *= 4;
-        if (++counter < cycles) return;
+        if (++counter < cycles(rate, decrease, exponential)) return;
         counter = 0;
+        level = next_level(rate, decrease, exponential);
+    }
+    // the samples between two changes of the level (it depends on the level only through the exponential increase)
+    int cycles(int rate, bool decrease, bool exponential) const {
+        int c = 1 << std::max(0, (rate >> 2) - 11);
+        if (exponential && !decrease && level > 0x6000) c *= 4;
+        return c;
+    }
+    // the level after the step that changes it
+    std::int32_t next_level(int rate, bool decrease, bool exponential) const {
+        const int shift = rate >> 2;
         int delta = (decrease ? -8 + (rate & 3) : 7 - (rate & 3)) << std::max(0, 11 - shift);
         if (exponential && decrease) delta = delta * level / 0x8000;
-        level = std::clamp(level + delta, 0, 0x7FFF);
+        return std::clamp(level + delta, 0, 0x7FFF);
+    }
+    // How many of the next calls of step() (at most 'limit') keep the level as it is. In these calls only the counter moves,
+    // thus skip() can do them at once. A level that the step does not change (at the end of its range, or an exponential
+    // decrease that rounds to 0) stays for all calls.
+    unsigned quiet(int rate, bool decrease, bool exponential, unsigned limit) const {
+        if (next_level(rate, decrease, exponential) == level) return limit;
+        const std::int64_t left = static_cast<std::int64_t>(cycles(rate, decrease, exponential)) - counter;
+        return left <= 1 ? 0u : static_cast<unsigned>(std::min<std::int64_t>(limit, left - 1));
+    }
+    // n calls of step() that keep the level (n from quiet()): the counter counts up and starts again at 0 at each step
+    void skip(int rate, bool decrease, bool exponential, unsigned n) {
+        if (!n) return;
+        const std::int64_t c = cycles(rate, decrease, exponential), after = static_cast<std::int64_t>(counter) + n;
+        if (after < c) {
+            counter = static_cast<int>(after);
+            return;
+        }
+        const std::int64_t first = std::max<std::int64_t>(1, c - counter);  // the call that sets the counter to 0
+        counter = static_cast<int>((n - first) % c);
     }
 };
 
@@ -231,10 +258,33 @@ void update_envelope(Voice &v) {
     }
 }
 
-std::int32_t volume(std::uint16_t reg, Envelope &e) {
-    if (!(reg & 0x8000u)) return static_cast<std::int16_t>(reg << 1);
-    e.step(reg & 0x7F, reg & 0x2000u, reg & 0x4000u);
-    return e.level;
+// The values that update_envelope gives to Envelope::step in the phase of the voice. The result is true if the phase stays
+// while the level stays (the test of update_envelope is false at the present level).
+bool envelope_rate(const Voice &v, int &rate, bool &decrease, bool &exponential) {
+    const std::int32_t level = v.env.level;
+    switch (v.phase) {
+    case kAttack:
+        rate = (v.adsr1 >> 8) & 0x7F;
+        decrease = false;
+        exponential = v.adsr1 & 0x8000u;
+        return level < 0x7FFF;
+    case kDecay:
+        rate = ((v.adsr1 >> 4) & 0xF) << 2;
+        decrease = exponential = true;
+        return level > ((v.adsr1 & 0xF) + 1) * 0x800;
+    case kSustain:
+        rate = (v.adsr2 >> 6) & 0x7F;
+        decrease = v.adsr2 & 0x4000u;
+        exponential = v.adsr2 & 0x8000u;
+        return true;
+    case kRelease:
+        rate = (v.adsr2 & 0x1F) << 2;
+        decrease = true;
+        exponential = v.adsr2 & 0x20u;
+        return level > 0;
+    default:
+        return false;
+    }
 }
 
 std::int16_t clamp16(std::int32_t v) { return static_cast<std::int16_t>(std::clamp(v, -32768, 32767)); }
@@ -264,15 +314,62 @@ Routing routing(const Core &k) {
     return r;
 }
 
-void render_voice(Voice &v, unsigned voice, const Routing &route, std::int32_t (*dry)[2], std::int32_t (*wet)[2], std::int16_t *raw) {
-    if (v.key_on) key_on(v);
-    const std::uint32_t bit = 1u << voice;
-    const std::uint32_t step = std::min<std::uint32_t>(v.pitch, 0x3FFFu);
-    const bool sweep_l = v.voll & 0x8000u, sweep_r = v.volr & 0x8000u;
-    const std::int32_t fixed_l = static_cast<std::int16_t>(v.voll << 1), fixed_r = static_cast<std::int16_t>(v.volr << 1);
+// n samples of the voice in the first block: the interpolated sample times the envelope level of each sample (level(j)).
+// (b0 * (0x1000 - frac) + b1 * frac) >> 12 is the same as b0 + ((b1 - b0) * frac >> 12), because b0 << 12 has no bits below
+// bit 12. The second form has one multiplication less.
+template <class Level> void interpolate(const std::int16_t *buffer, std::uint32_t position, std::uint32_t step, Level level, std::int32_t *out, unsigned n) {
+    if (step == 0x1000u) {
+        // the original pitch: the same fraction for each sample and one sample further each time (the compiler makes vectors of it)
+        const std::int16_t *b = buffer + (position >> 12);
+        const std::int32_t frac = static_cast<std::int32_t>(position & 0xFFFu);
+        for (unsigned j = 0; j < n; ++j) out[j] = (b[j] + ((b[j + 1] - b[j]) * frac >> 12)) * level(j) >> 15;
+        return;
+    }
+    for (unsigned j = 0; j < n; ++j, position += step) {
+        const std::int16_t *b = buffer + (position >> 12);
+        const std::int32_t frac = static_cast<std::int32_t>(position & 0xFFFu);
+        out[j] = (b[0] + ((b[1] - b[0]) * frac >> 12)) * level(j) >> 15;
+    }
+}
+
+// The samples of the voice after the envelope (at most kBatch, fewer if the voice goes off) into 'out'. The result is their number.
+// Each sample has the steps of the chip in this order: the sample, the next position (and the next block), the envelope. In the
+// samples before the end of the first block the envelope does not depend on the sample, thus these parts are done one after
+// the other for a run of samples: a run in which the envelope keeps its level (Envelope::quiet) needs only the interpolation.
+// The sample that goes into the next block takes all steps alone.
+unsigned render_samples(Voice &v, std::uint32_t step, std::int32_t *out) {
+    constexpr std::uint32_t kEnd = 28u << 12;
     std::uint32_t position = v.position;
-    for (unsigned n = 0; n < kBatch; ++n) {
-        if (v.phase == kOff) break;
+    unsigned count = 0;
+    while (count < kBatch && v.phase != kOff) {
+        // the samples after which the position is still in the first block
+        const unsigned room = position >= kEnd ? 0u : std::min(step ? std::min<std::uint32_t>((kEnd - 1 - position) / step, kBatch) : kBatch, kBatch - count);
+        if (room) {
+            int rate = 0;
+            bool decrease = false, exponential = false;
+            const unsigned run = envelope_rate(v, rate, decrease, exponential) ? v.env.quiet(rate, decrease, exponential, room) : 0u;
+            if (run) {
+                const std::int32_t level = v.env.level;
+                if (level) interpolate(v.buffer, position, step, [level](unsigned) { return level; }, out + count, run);
+                else std::fill(out + count, out + count + run, 0);
+                v.env.skip(rate, decrease, exponential, run);
+                position += run * step;
+                count += run;
+                continue;
+            }
+            // the envelope changes: its levels first, up to the sample in which the voice goes off
+            std::int32_t level[kBatch];
+            unsigned k = 0;
+            while (k < room) {
+                update_envelope(v);
+                level[k++] = v.env.level;
+                if (v.phase == kOff) break;
+            }
+            interpolate(v.buffer, position, step, [&level](unsigned j) { return level[j]; }, out + count, k);
+            position += k * step;
+            count += k;
+            continue;
+        }
         const std::uint32_t index = position >> 12, frac = position & 0xFFFu;
         const std::int32_t sample = (v.buffer[index] * static_cast<std::int32_t>(0x1000 - frac) + v.buffer[index + 1] * static_cast<std::int32_t>(frac)) >> 12;
         position += step;
@@ -293,17 +390,61 @@ void render_voice(Voice &v, unsigned voice, const Routing &route, std::int32_t (
             decode_block(v, v.buffer + 28);
         }
         update_envelope(v);
-        const std::int32_t out = sample * v.env.level >> 15;
-        if (raw) raw[n] = clamp16(out);
-        // the volume sweeps step once per sample whatever the voice is sent to
-        const std::int32_t l = out * (sweep_l ? volume(v.voll, v.vol[0]) : fixed_l) >> 15;
-        const std::int32_t r = out * (sweep_r ? volume(v.volr, v.vol[1]) : fixed_r) >> 15;
-        if (route.dry[0] & bit) dry[n][0] += l;
-        if (route.dry[1] & bit) dry[n][1] += r;
-        if (route.wet[0] & bit) wet[n][0] += l;
-        if (route.wet[1] & bit) wet[n][1] += r;
+        out[count++] = sample * v.env.level >> 15;
     }
     v.position = position;
+    return count;
+}
+
+// The volume of one side for the n samples: a fixed volume, or a sweep that steps once for each sample
+void side_volume(std::uint16_t reg, Envelope &e, unsigned n, std::int32_t *gain) {
+    if (!(reg & 0x8000u)) {
+        std::fill(gain, gain + n, static_cast<std::int32_t>(static_cast<std::int16_t>(reg << 1)));
+        return;
+    }
+    const int rate = reg & 0x7F;
+    const bool decrease = reg & 0x2000u, exponential = reg & 0x4000u;
+    for (unsigned i = 0; i < n;) {
+        if (const unsigned run = e.quiet(rate, decrease, exponential, n - i)) {
+            std::fill(gain + i, gain + i + run, e.level);
+            e.skip(rate, decrease, exponential, run);
+            i += run;
+        } else {
+            e.step(rate, decrease, exponential);
+            gain[i++] = e.level;
+        }
+    }
+}
+
+// the n samples of one voice into a pair of sums (dry or wet), on the sides that the routing gives
+void add_sides(std::int32_t (*to)[2], bool left, bool right, const std::int32_t (*side)[kBatch], unsigned n) {
+    if (left && right) {
+        for (unsigned i = 0; i < n; ++i) {
+            to[i][0] += side[0][i];
+            to[i][1] += side[1][i];
+        }
+    } else if (left || right) {
+        const int s = left ? 0 : 1;
+        for (unsigned i = 0; i < n; ++i) to[i][s] += side[s][i];
+    }
+}
+
+void render_voice(Voice &v, unsigned voice, const Routing &route, std::int32_t (*dry)[2], std::int32_t (*wet)[2], std::int16_t *raw) {
+    if (v.key_on) key_on(v);
+    if (v.phase == kOff) return;
+    std::int32_t out[kBatch];
+    const unsigned n = render_samples(v, std::min<std::uint32_t>(v.pitch, 0x3FFFu), out);
+    if (raw)
+        for (unsigned i = 0; i < n; ++i) raw[i] = clamp16(out[i]);
+    // the volume sweeps step once per sample whatever the voice is sent to
+    std::int32_t side[2][kBatch];
+    side_volume(v.voll, v.vol[0], n, side[0]);
+    side_volume(v.volr, v.vol[1], n, side[1]);
+    for (int s = 0; s < 2; ++s)
+        for (unsigned i = 0; i < n; ++i) side[s][i] = out[i] * side[s][i] >> 15;
+    const std::uint32_t bit = 1u << voice;
+    add_sides(dry, route.dry[0] & bit, route.dry[1] & bit, side, n);
+    add_sides(wet, route.wet[0] & bit, route.wet[1] & bit, side, n);
 }
 
 void feed_input(int core) {
