@@ -128,9 +128,17 @@ std::uint64_t next_event_time() {
 // PS2_IOP_THREAD: the IOP job from the last border to now starts after the events of the border (iop/thread.hpp). When the
 // EE is idle (idle()), the job runs at once on this thread: the EE has no work to do in parallel.
 bool g_iop_inline = false;
+// PS2_IOP_JOB_CYCLES (with PS2_IOP_THREAD): an IOP job covers at least this many EE cycles (default 0: each border with new
+// time). A border before that time does not wait for the IOP. A longer job means fewer handovers and a later IOP.
+const std::uint64_t g_iop_job_cycles = std::strtoull(os::env("PS2_IOP_JOB_CYCLES").c_str(), nullptr, 10);
+// sync_iop waits for the IOP job and launch_iop starts the next one only at a border where this is true
+bool iop_job_due() {
+    const std::uint64_t t = now();
+    return t > g_iop_synced && t - g_iop_synced >= g_iop_job_cycles;
+}
 void launch_iop() {
     const std::uint64_t t = now();
-    if (t <= g_iop_synced) return;
+    if (!iop_job_due()) return;
     if (g_iop_inline) iop::async::run_inline(t - g_iop_synced);
     else iop::async::launch(t - g_iop_synced);
     g_iop_synced = t;
@@ -860,8 +868,8 @@ void sync_iop() {
     const cost::Timer whole(cost::kSync);
     if (iop::async::enabled()) {
         // PS2_IOP_THREAD: the IOP job of the slice before ends here, and the packets of the IOP go to the EE. The next job starts
-        // after the events (launch_iop). Without new EE time there is no job to wait for here.
-        if (now() > g_iop_synced) {
+        // after the events (launch_iop). Without new EE time (or less than PS2_IOP_JOB_CYCLES) the IOP goes on with its job.
+        if (iop_job_due()) {
             iop::async::join();
             const cost::Timer pump_time(cost::kSifPump);
             sif::pump();
