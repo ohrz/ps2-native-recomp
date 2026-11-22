@@ -122,7 +122,7 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
 }
 
 int usage() {
-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--out dir] [--stats] [--hot-split [--guard-groups] [--local-budget]]\n");
+    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--out dir] [--stats] [--hot-split [--guard-groups] [--local-budget] [--hot-inline file|all]]\n");
     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir;
+    std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir, hot_inline_path;
     bool stats = false, hot_split = false, guard_groups = false, local_budget = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
         else if (arg == "--hot-split") hot_split = true;
         else if (arg == "--guard-groups") guard_groups = true;
         else if (arg == "--local-budget") local_budget = true;
+        else if (arg == "--hot-inline" && i + 1 < argc) hot_inline_path = argv[++i];
         else if (arg == "--out" && i + 1 < argc) out = argv[++i];
         else if (arg == "--probes" && i + 1 < argc) probes_path = argv[++i];
         else if (arg == "--toggles" && i + 1 < argc) toggles_path = argv[++i];
@@ -341,6 +342,16 @@ int main(int argc, char **argv) {
             options.hot_split = hot_split;
             options.guard_groups = hot_split && guard_groups;
             options.local_budget = hot_split && local_budget;
+            // --hot-inline: a file with one key "<label> <segment>" on each line (scripts/hot_inline.py), or "all"
+            if (hot_split && hot_inline_path == "all") options.hot_inline_all = true;
+            else if (hot_split && !hot_inline_path.empty()) {
+                std::ifstream in(hot_inline_path);
+                if (!in) throw std::runtime_error("cannot read " + hot_inline_path);
+                for (std::string key; std::getline(in, key);) {
+                    while (!key.empty() && (key.back() == '\r' || key.back() == ' ')) key.pop_back();
+                    if (!key.empty() && key[0] != '#') options.hot_inline.insert(key);
+                }
+            }
             if (!probes_path.empty())
                 for (std::uint32_t a : read_entries(probes_path).main) options.probes.insert(a);
             if (!toggles_path.empty()) options.toggles = read_toggles(toggles_path);

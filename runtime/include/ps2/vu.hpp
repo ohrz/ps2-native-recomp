@@ -310,17 +310,17 @@ PS2_VU_SIMD_ALWAYS void macro_flags_value(PS2_NE Vu0Regs &v, simd::u4 r, unsigne
 }
 // The result goes into the lanes of dest of fd (of ACC), the flags come from the lanes of dest. The inputs are read
 // before the write, as in arith: fd can be one of the sources.
-inline void arith4(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
+PS2_INLINE_HELPER void arith4(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
     const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd]));
     if (__builtin_expect(g_macro_flags, 0)) macro_flags_value(v, r, dest);
     if (fd) v.vf[fd] = simd::to_reg(r);
 }
-inline void arith4_acc(PS2_NE Vu0Regs &v, unsigned dest, simd::u4 value) {
+PS2_INLINE_HELPER void arith4_acc(PS2_NE Vu0Regs &v, unsigned dest, simd::u4 value) {
     const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.acc));
     if (__builtin_expect(g_macro_flags, 0)) macro_flags_value(v, r, dest);
     v.acc = simd::to_reg(r);
 }
-inline simd::u4 vf4(PS2_NE const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
+PS2_INLINE_HELPER simd::u4 vf4(PS2_NE const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
 // One copy of each instruction for the whole program: the generated units call them at about 16000 places.
 // PS2_VU_MACRO_INLINE=1 (for a PGO build): the compiler can inline them where the profile shows hot calls. On the
 // ZCU106 (fight of GoW2) this gave 1.17 ms less CPU time on the emulation thread for each frame.
@@ -402,7 +402,7 @@ PS2_VU_MACRO_OP void msubabc(PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std:
 
 // ACC.xyz = fs.yzx * ft.zxy, ACC.w stays. OPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy, fd.w stays.
 template <bool S = true>
-inline simd::u4 outer4(PS2_NE const Vu0Regs &v, unsigned fs, unsigned ft) {
+PS2_INLINE_HELPER simd::u4 outer4(PS2_NE const Vu0Regs &v, unsigned fs, unsigned ft) {
     const simd::u4 s = vf4(v, fs), t = vf4(v, ft);
     return simd::mul4<S>(__builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3));
 }

@@ -144,6 +144,7 @@ std::string group_macro_ops(const std::string &text) {
 struct SplitCount {
     std::size_t guards = 0, exits = 0, grouped = 0;
     std::size_t budget_units = 0, budget_calls = 0;
+    std::size_t inlined = 0;
 };
 
 namespace {
@@ -403,9 +404,56 @@ bool local_budget(std::string &text, std::size_t &calls) {
     return true;
 }
 
+// Inline operations of the hot segments (CodegenOptions::hot_inline, option --hot-inline of eerecomp).
+// Reason: clang with PGO inlines the VU0 macro operations and the FPU operations at the calls that its estimate of the
+// block frequencies shows as hot. In a hot unit function this estimate is not stable: a small change of the control
+// flow (for example --local-budget) moves many hot operations out of line again.
+// A segment starts at a label of the hot function and after each line with a branch (goto to a label, return). The key
+// of a segment is "<label> <number>": the last label before it and the count of segments after that label (0 is the
+// segment that starts at the label). A line that leaves to the slow function does not end a segment.
+// In each marked segment the pass puts PS2_HOT_INLINE (runtime/include/ps2/attr.hpp) before each statement with one
+// of the operations below. scripts/hot_inline.py makes the list of hot segments from a PGO profile. The slow function
+// does not change, and the arithmetic does not change.
+std::string hot_inline(const std::string &hot, const std::set<std::string> &keys, bool all, std::size_t &count) {
+    static const std::regex op(
+        R"((^    |\{ |; )(vu::(add|addbc|sub|subbc|mul|mulbc|madd|maddbc|msub|msubbc|adda|addabc|suba|subabc|mula|mulabc|)"
+        R"(madda|maddabc|msuba|msubabc|opmula|opmsub)(_rz)?\(c\.vu0, |(c\.f\[\d+\]|c\.facc) = fp::(ee::add|ee::sub|ee::mul|)"
+        R"(ee::madd|ee::msub|ee::div|cvt_s_w|cvt_w_s)\())");
+    static const std::regex label_line(R"(^([A-Za-z_][A-Za-z0-9_]*):$)");
+    static const std::regex branch(R"(\bgoto (?!slow_exit\b)|\breturn\b)");
+    std::string out, label = "-";
+    std::size_t segment = 0;
+    std::smatch m;
+    for (std::size_t a = 0; a < hot.size();) {
+        std::size_t b = hot.find('\n', a);
+        if (b == std::string::npos) b = hot.size();
+        std::string l = hot.substr(a, b - a);
+        a = b + 1;
+        if (std::regex_match(l, m, label_line)) {
+            label = m[1].str();
+            segment = 0;
+        } else if (all || keys.contains(std::format("{} {}", label, segment))) {
+            std::string marked;
+            std::size_t from = 0;
+            for (std::sregex_iterator it(l.begin(), l.end(), op), none; it != none; ++it) {
+                const std::size_t at = static_cast<std::size_t>(it->position(2));
+                marked += l.substr(from, at - from) + "PS2_HOT_INLINE ";
+                from = at;
+                ++count;
+            }
+            l = marked + l.substr(from);
+        }
+        if (std::regex_search(l, branch)) ++segment;
+        out += l;
+        if (b < hot.size()) out += '\n';
+    }
+    return out;
 }
 
-std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count, bool groups, bool budget) {
+}
+
+std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count, const CodegenOptions &options) {
+    const bool groups = options.guard_groups, budget = options.local_budget;
     std::vector<std::string> lines;
     for (std::size_t a = 0; a < text.size();) {
         std::size_t b = text.find('\n', a);
@@ -475,6 +523,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
     // the macro groups of the hot function: the guard of an access in a group sets the old FPCR before it leaves
     hot = group_macro_ops(hot);
     if (groups) hot = group_guards(hot, count);
+    if (options.hot_inline_all || !options.hot_inline.empty()) hot = hot_inline(hot, options.hot_inline, options.hot_inline_all, count.inlined);
 
     std::string out;
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
@@ -717,7 +766,7 @@ private:
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
         write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)),
-                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_.guard_groups, options_.local_budget) : group_macro_ops(out_.str()));
+                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_) : group_macro_ops(out_.str()));
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
@@ -1508,6 +1557,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         split.grouped += generator.split().grouped;
         split.budget_units += generator.split().budget_units;
         split.budget_calls += generator.split().budget_calls;
+        split.inlined += generator.split().inlined;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
             header << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
@@ -1573,6 +1623,8 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     if (!options.quiet && options.guard_groups) std::printf("guard groups: %zu accesses without an own guard\n", split.grouped);
     if (!options.quiet && options.local_budget)
         std::printf("local budget: %zu hot functions, %zu calls with a copy of the budget\n", split.budget_units, split.budget_calls);
+    if (!options.quiet && (options.hot_inline_all || !options.hot_inline.empty()))
+        std::printf("hot inline: %zu operations with PS2_HOT_INLINE\n", split.inlined);
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }
 

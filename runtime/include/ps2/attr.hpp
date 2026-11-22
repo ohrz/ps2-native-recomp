@@ -18,3 +18,19 @@
 #else
 #define PS2_NE
 #endif
+
+// PS2_HOT_INLINE before a statement: Clang inlines each call of the statement (statement attribute always_inline,
+// Clang 16 and later). eerecomp --hot-inline puts it before the VU0 macro operations and the FPU operations of a hot
+// unit function. Then the PGO estimate of the block frequencies does not decide the inlining of these operations.
+// Clang inlines such a call before it optimizes the callee. Thus a helper in the body of an operation must have
+// PS2_INLINE_HELPER. Without it, the helper stays a call in the unit function.
+#if defined(__clang__) && __clang_major__ >= 16
+#define PS2_HOT_INLINE [[clang::always_inline]]
+#else
+#define PS2_HOT_INLINE
+#endif
+#if defined(__clang__) || defined(__GNUC__)
+#define PS2_INLINE_HELPER inline __attribute__((always_inline))
+#else
+#define PS2_INLINE_HELPER inline
+#endif

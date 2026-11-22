@@ -40,6 +40,10 @@ struct CodegenOptions {
     // The budget of a hot function is a local variable, not a field of the Cpu (eerecomp --local-budget, see
     // local_budget in codegen.cpp). Needs hot_split.
     bool local_budget = false;
+    // Clang inlines the VU0 macro operations and the FPU operations of the hot segments (eerecomp --hot-inline, see
+    // hot_inline in codegen.cpp). A key is "<label> <segment>". hot_inline_all marks all segments. Needs hot_split.
+    std::set<std::string> hot_inline;
+    bool hot_inline_all = false;
 };
 
 struct Translation {

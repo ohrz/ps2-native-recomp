@@ -5,6 +5,7 @@ The hot function has a guard at each memory access and no call of a slow path. I
 function, which starts again at the access. Without the option the output does not change.
 With --guard-groups, the accesses of a straight sequence that have the same base register get one guard.
 With --local-budget, the hot function keeps the budget in a local variable and gives it to the Cpu at each exit and call.
+With --hot-inline, the VU0 macro operations and the FPU operations of the listed hot segments get PS2_HOT_INLINE.
 No game data is used by this fixture.
 """
 from pathlib import Path
@@ -52,6 +53,12 @@ code = [
     0x8C820064,  # 100060: lw v0, 100(a0)       (load in the delay slot of a return)
     0x03E00008,  # 100064: jr ra
     0x00000000,  # 100068: nop
+    0x46020800,  # 10006C: add.s f0, f1, f2
+    0x460208C2,  # 100070: mul.s f3, f1, f2
+    0x4BE31068,  # 100074: vadd.xyzw vf1, vf2, vf3
+    0x4BE2092A,  # 100078: vmul.xyzw vf4, vf1, vf2
+    0x03E00008,  # 10007C: jr ra
+    0x00000000,  # 100080: nop
 ]
 ACCESS = r'\b(ld8|ld16|ld32|ld64|ld128|st8|st16|st32|st64|st128|lwl|lwr|ldl|ldr|swl|swr|sdl|sdr)\('
 
@@ -71,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
     struct.pack_into('<8I', data, 52, 1, 0x100, 0x100000, 0, size, size, 5, 4)
     struct.pack_into('<%dI' % len(code), data, 0x100, *code)
     (work / 'input.elf').write_bytes(data)
-    (work / 'entries.txt').write_text('100000\n100064\n')
+    (work / 'entries.txt').write_text('100000\n100064\n10006C\n')
     plain = translate(work, 'plain')
     assert 'hot split' not in plain, plain
     plain_text = (work / 'plain' / 'unit_0000.cpp').read_text()
@@ -134,7 +141,28 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
         f'{len(calls)} calls with the Cpu, {len(copies)} with a copy of the budget, {len(returns)} tail calls, report {copied}'
     assert slow_budget == slow_groups, 'the budget pass changed the slow function'
     assert hot_budget.count('PS2_HOT') == guards, 'the budget pass changed the accesses'
-    for out in ('plain', 'split', 'groups', 'budget'):
+    # PS2_HOT_INLINE before the operations of the listed segments of the hot function, not in the slow function
+    def inline(out, *options):
+        report = translate(work, out, '--hot-split', '--guard-groups', '--local-budget', *options)
+        found = re.search(r'hot inline: (\d+) operations with PS2_HOT_INLINE', report)
+        assert found, report
+        text = (work / out / 'unit_0000.cpp').read_text()
+        at = text.index('\nvoid unit_0000(PS2_NE Cpu &__restrict c, ')
+        end = text.index('slow_exit:', at)
+        hot_inline, slow_inline = text[at:end], text[text.index('static void unit_0000_slow(', end):]
+        assert hot_inline.count('PS2_HOT_INLINE ') == int(found.group(1)), 'the report and the hot function do not agree'
+        assert slow_inline == slow_budget, 'the inline pass changed the slow function'
+        assert hot_inline.replace('PS2_HOT_INLINE ', '') == hot_budget, 'the inline pass changed more than the marks'
+        return hot_inline
+    hot_all = inline('inline_all', '--hot-inline', 'all')
+    for op in ('c.f[0] = fp::ee::add(', 'c.f[3] = fp::ee::mul(', 'vu::add_rz(c.vu0, ', 'vu::mul_rz(c.vu0, '):
+        assert 'PS2_HOT_INLINE ' + op in hot_all, f'{op} has no mark'
+    assert hot_all.count('PS2_HOT_INLINE ') == 4, 'only the four operations get a mark'
+    (work / 'hot.txt').write_text('# list\nL_0010006C 0\n')
+    assert inline('inline_list', '--hot-inline', str(work / 'hot.txt')) == hot_all, 'the list does not mark the segment'
+    (work / 'cold.txt').write_text('L_0010006C 1\nL_00100000 0\n')
+    assert 'PS2_HOT_INLINE' not in inline('inline_cold', '--hot-inline', str(work / 'cold.txt')), 'a segment without a key has a mark'
+    for out in ('plain', 'split', 'groups', 'budget', 'inline_all'):
         subprocess.run([compiler, '-std=c++20', '-fsyntax-only', '-Werror', '-I' + str(root / 'runtime/include'),
                         '-I' + str(work / out), *map(str, (work / out).glob('*.cpp'))], check=True)
 print(f'Hot split regression passed ({guards} guards)')

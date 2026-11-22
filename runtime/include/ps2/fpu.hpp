@@ -13,11 +13,11 @@ inline constexpr std::uint32_t kSign = 0x80000000u;
 inline constexpr std::uint32_t kAbs = 0x7FFFFFFFu;
 inline constexpr std::uint32_t kOne = 0x3F800000u;
 
-inline std::uint32_t exponent(std::uint32_t x) { return (x >> 23) & 0xFFu; }
-inline std::uint32_t flush(std::uint32_t x) { return exponent(x) ? x : (x & kSign); }
-inline std::uint32_t mantissa(std::uint32_t x) { return (x & 0x7FFFFFu) | 0x800000u; }
+PS2_INLINE_HELPER std::uint32_t exponent(std::uint32_t x) { return (x >> 23) & 0xFFu; }
+PS2_INLINE_HELPER std::uint32_t flush(std::uint32_t x) { return exponent(x) ? x : (x & kSign); }
+PS2_INLINE_HELPER std::uint32_t mantissa(std::uint32_t x) { return (x & 0x7FFFFFu) | 0x800000u; }
 
-inline std::uint32_t pack(std::uint32_t sign, int e, std::uint32_t m) {
+PS2_INLINE_HELPER std::uint32_t pack(std::uint32_t sign, int e, std::uint32_t m) {
     if (e > 255) return sign | kAbs;
     if (e <= 0) return sign;
     return sign | (static_cast<std::uint32_t>(e) << 23) | (m & 0x7FFFFFu);
@@ -78,7 +78,7 @@ inline double to_double(std::uint32_t x) {
     return std::bit_cast<double>(bits);
 }
 
-inline std::uint32_t from_double(double d) {
+PS2_INLINE_HELPER std::uint32_t from_double(double d) {
     const std::uint64_t bits = std::bit_cast<std::uint64_t>(d);
     const std::uint32_t sign = static_cast<std::uint32_t>(bits >> 32) & kSign;
     const int e = static_cast<int>((bits >> 52) & 0x7FFu);
@@ -163,7 +163,7 @@ inline std::int32_t order_key(std::uint32_t x) {
 inline std::uint32_t vu_max(std::uint32_t a, std::uint32_t b) { return order_key(a) >= order_key(b) ? a : b; }
 inline std::uint32_t vu_min(std::uint32_t a, std::uint32_t b) { return order_key(a) <= order_key(b) ? a : b; }
 
-inline std::uint32_t to_fixed(std::uint32_t x, int fraction) {
+PS2_INLINE_HELPER std::uint32_t to_fixed(std::uint32_t x, int fraction) {
     const int e = static_cast<int>(exponent(x)) + fraction;
     if (e <= 126 || !exponent(x)) return 0;
     const bool negative = x & kSign;
@@ -174,7 +174,7 @@ inline std::uint32_t to_fixed(std::uint32_t x, int fraction) {
     return negative ? 0u - v : v;
 }
 
-inline std::uint32_t from_fixed(std::int32_t v, int fraction) {
+PS2_INLINE_HELPER std::uint32_t from_fixed(std::int32_t v, int fraction) {
     return from_double(static_cast<double>(v) / static_cast<double>(1u << fraction));
 }
 
@@ -206,13 +206,13 @@ struct Value {
     std::uint32_t m;
 };
 
-inline Value unpack(std::uint32_t x) {
+PS2_INLINE_HELPER Value unpack(std::uint32_t x) {
     const std::uint32_t e = exponent(x);
     if (!e) return {x & kSign, 0, 0};
     return {x & kSign, static_cast<int>(e), mantissa(x)};
 }
 
-inline std::uint32_t pack(PS2_NE std::uint32_t &fcr, const Value &v) {
+PS2_INLINE_HELPER std::uint32_t pack(PS2_NE std::uint32_t &fcr, const Value &v) {
     if (!v.m || v.e <= 0) return v.sign;
     if (v.e > 255) {
         fcr |= kFlagOverflow;
@@ -221,7 +221,7 @@ inline std::uint32_t pack(PS2_NE std::uint32_t &fcr, const Value &v) {
     return v.sign | (static_cast<std::uint32_t>(v.e) << 23) | (v.m & 0x7FFFFFu);
 }
 
-inline Value add_value(Value a, Value b) {
+PS2_INLINE_HELPER Value add_value(Value a, Value b) {
     if (!b.m) return a.m ? a : Value{a.sign & b.sign, 0, 0};
     if (!a.m) return b;
     if (b.e > a.e || (b.e == a.e && b.m > a.m)) std::swap(a, b);
@@ -245,7 +245,7 @@ inline Value add_value(Value a, Value b) {
     return {a.sign, e, ma >> 1};
 }
 
-inline Value mul_value(std::uint32_t a, std::uint32_t b, bool booth = true) {
+PS2_INLINE_HELPER Value mul_value(std::uint32_t a, std::uint32_t b, bool booth = true) {
     const Value x = unpack(a), y = unpack(b);
     const std::uint32_t sign = x.sign ^ y.sign;
     if (!x.m || !y.m) return {sign, 0, 0};
@@ -261,7 +261,7 @@ inline Value mul_value(std::uint32_t a, std::uint32_t b, bool booth = true) {
     return {sign, e, static_cast<std::uint32_t>(p)};
 }
 
-inline Value negated(Value v) {
+PS2_INLINE_HELPER Value negated(Value v) {
     v.sign ^= kSign;
     return v;
 }
@@ -283,7 +283,7 @@ inline std::uint32_t msub(PS2_NE std::uint32_t &fcr, std::uint32_t acc, std::uin
 }
 
 // Quotient of two non-zero numbers, rounded to nearest (ties to even).
-inline std::uint32_t divide(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
+PS2_INLINE_HELPER std::uint32_t divide(PS2_NE std::uint32_t &fcr, std::uint32_t a, std::uint32_t b) {
     const Value x = unpack(a), y = unpack(b);
     const std::uint64_t num = static_cast<std::uint64_t>(x.m) << 25;
     std::uint64_t q = num / y.m;
