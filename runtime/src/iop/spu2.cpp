@@ -206,15 +206,45 @@ void decode_block(Voice &v, std::int16_t *out) {
     const std::uint16_t header = g_ram[at];
     const int shift = header & 0xF, filter = std::min((header >> 4) & 0xF, 4);
     const unsigned flags = header >> 8;
-    for (int i = 0; i < 28; ++i) {
-        const std::uint16_t word = g_ram[(at + 1 + i / 4) & kRamMask];
-        std::int32_t sample = static_cast<std::int16_t>(((word >> ((i & 3) * 4)) & 0xF) << 12) >> shift;
-        sample += (v.s1 * kFilter[filter][0] + v.s2 * kFilter[filter][1] + 32) >> 6;
-        sample = std::clamp(sample, -32768, 32767);
-        v.s2 = v.s1;
-        v.s1 = sample;
-        out[i] = static_cast<std::int16_t>(sample);
+    // the 28 values of the nibbles first (the compiler makes vectors of this), then the filter, which needs the sample before
+    std::int32_t value[28];
+    for (int i = 0; i < 28; ++i) value[i] = static_cast<std::int16_t>(((g_ram[(at + 1 + i / 4) & kRamMask] >> ((i & 3) * 4)) & 0xF) << 12) >> shift;
+    std::int32_t s1 = v.s1, s2 = v.s2;
+    if (filter == 0) {
+        // no filter: (s1 * 0 + s2 * 0 + 32) >> 6 is 0 and a value is always in the 16-bit range
+        for (int i = 0; i < 28; ++i) out[i] = static_cast<std::int16_t>(value[i]);
+        s1 = value[27];
+        s2 = value[26];
+    } else {
+        // First without the limit to 16 bits: then each sample waits only for the multiplication and the addition of the
+        // sample before. Up to the first sample outside the 16-bit range the result is the same. If there is such a sample
+        // (almost never), the block is done again with the limit. The products are unsigned: after a sample outside the
+        // range the values can grow past 32 bits, and an unsigned product only wraps (the values are not used then).
+        const int f0 = kFilter[filter][0], f1 = kFilter[filter][1];
+        const std::uint32_t u0 = static_cast<std::uint32_t>(f0), u1 = static_cast<std::uint32_t>(f1);
+        std::int32_t a = s1, b = s2;
+        std::uint32_t outside = 0;
+        for (int i = 0; i < 28; ++i) {
+            const std::int32_t sample = value[i] + (static_cast<std::int32_t>(static_cast<std::uint32_t>(a) * u0 + static_cast<std::uint32_t>(b) * u1 + 32u) >> 6);
+            outside |= static_cast<std::uint32_t>(sample + 32768) >> 16;
+            b = a;
+            a = sample;
+            out[i] = static_cast<std::int16_t>(sample);
+        }
+        if (!outside) {
+            s1 = a;
+            s2 = b;
+        } else {
+            for (int i = 0; i < 28; ++i) {
+                const std::int32_t sample = std::clamp(value[i] + ((s1 * f0 + s2 * f1 + 32) >> 6), -32768, 32767);
+                s2 = s1;
+                s1 = sample;
+                out[i] = static_cast<std::int16_t>(sample);
+            }
+        }
     }
+    v.s1 = s1;
+    v.s2 = s2;
     v.block[out == v.buffer ? 0 : 1] = at;
     block_end(v)[out == v.buffer ? 0 : 1] = (flags & 1u) != 0;
     if ((flags & 4u) && !v.lsax_written) v.lsax = at;
