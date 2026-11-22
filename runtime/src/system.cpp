@@ -9,6 +9,7 @@
 #include "iop/sif.hpp"
 #include "iop/sio2.hpp"
 #include "iop/spu2.hpp"
+#include "iop/thread.hpp"
 #include "ipu/ipu.hpp"
 #include "ps2/disc.hpp"
 #include "ps2/ee_live.hpp"
@@ -124,16 +125,34 @@ std::uint64_t next_event_time() {
     return t;
 }
 
+// PS2_IOP_THREAD: the IOP job from the last border to now starts after the events of the border (iop/thread.hpp). When the
+// EE is idle (idle()), the job runs at once on this thread: the EE has no work to do in parallel.
+bool g_iop_inline = false;
+void launch_iop() {
+    const std::uint64_t t = now();
+    if (t <= g_iop_synced) return;
+    if (g_iop_inline) iop::async::run_inline(t - g_iop_synced);
+    else iop::async::launch(t - g_iop_synced);
+    g_iop_synced = t;
+}
+
+// The end of the vblank on the IOP side (an event of the EE)
+void iop_vblank_end() {
+    iop::async::join();
+    iop::vblank(false);
+}
+
 void run_due_events() {
     sync_iop();
     for (;;) {
         const std::uint64_t t = now();
         auto it = std::min_element(g_events.begin(), g_events.end(), [](const Event &a, const Event &b) { return a.at < b.at; });
-        if (it == g_events.end() || it->at > t) return;
+        if (it == g_events.end() || it->at > t) break;
         auto action = std::move(it->action);
         g_events.erase(it);
         action();
     }
+    if (iop::async::enabled()) launch_iop();
 }
 
 void refill(Cpu &c) {
@@ -338,6 +357,7 @@ void report_load() {
 }
 
 void vblank() {
+    iop::async::join();  // PS2_IOP_THREAD: the pads, the cards and the vblank interrupt of the IOP below
     ++g_frames;
     note_emulation_cpu();
     // Offline EE cache preparation: capture only explicitly requested frames.
@@ -439,7 +459,7 @@ void vblank() {
     if (!g_options.frames_dir.empty() && frame_capture_requested(g_frames)) dump_frame();
     hw::vblank_start();
     iop::vblank(true);
-    schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, [] { iop::vblank(false); });
+    schedule(hw::kEventVblankEnd + 100, now() + hblank_cycles() * 22u, iop_vblank_end);
     kernel::on_vblank_start();
     if (g_options.max_frames && g_frames >= g_options.max_frames) halt("frame limit reached");
     if (g_options.save_state_frame && g_frames == g_options.save_state_frame) g_state_request = g_file_state_request = true;
@@ -449,6 +469,7 @@ void vblank() {
 
 void idle(Cpu &c) {
     std::uint64_t next = next_event_time();
+    if (next == UINT64_MAX) iop::async::join();
     if (next == UINT64_MAX && iop::idle()) {
         halt("deadlock: every thread waits and no event is pending");
         return;
@@ -457,7 +478,9 @@ void idle(Cpu &c) {
     g_base = std::max(now(), next);
     g_given = 0;
     c.budget = 0;
+    g_iop_inline = true;
     run_due_events();
+    g_iop_inline = false;
 }
 
 }
@@ -571,6 +594,8 @@ std::uint64_t now() {
 }
 
 std::uint64_t rtc_seconds() {
+    // The IOP thread (PS2_IOP_THREAD) does not read the EE time: it uses its own time, in EE cycles
+    if (g_options.rtc_epoch && iop::async::on_iop_thread()) return g_options.rtc_epoch + iop::cycles() * iop::kClockDivider / kEeClock;
     if (g_options.rtc_epoch) return g_options.rtc_epoch + now() / kEeClock;
     return static_cast<std::uint64_t>(std::time(nullptr));
 }
@@ -631,7 +656,7 @@ constexpr std::uint32_t kStateVersion = 9;
 
 std::function<void()> event_action(int id, std::uint64_t at) {
     if (id == hw::kEventVblank) return vblank;
-    if (id == hw::kEventVblankEnd + 100) return [] { iop::vblank(false); };
+    if (id == hw::kEventVblankEnd + 100) return iop_vblank_end;
     if (id >= hw::kEventCount) return kernel::alarm_action(id - hw::kEventCount);
     return hw::event_action(id, at);
 }
@@ -646,6 +671,7 @@ void sync_vu_thread() {
 }
 
 void machine_state(state::Stream &s) {
+    iop::async::join();  // PS2_IOP_THREAD: the IOP job ends, the IOP is at g_iop_synced
     char magic[8];
     std::memcpy(magic, kStateMagic, sizeof magic);
     s.bytes(magic, sizeof magic);
@@ -832,6 +858,16 @@ bool load_elf(std::span<const std::uint8_t> data, std::uint32_t &entry) {
 
 void sync_iop() {
     const cost::Timer whole(cost::kSync);
+    if (iop::async::enabled()) {
+        // PS2_IOP_THREAD: the IOP job of the slice before ends here, and the packets of the IOP go to the EE. The next job starts
+        // after the events (launch_iop). Without new EE time there is no job to wait for here.
+        if (now() > g_iop_synced) {
+            iop::async::join();
+            const cost::Timer pump_time(cost::kSifPump);
+            sif::pump();
+        }
+        return;
+    }
     const std::uint64_t t = now();
     if (t > g_iop_synced) {
         iop::run(t - g_iop_synced);
@@ -1014,6 +1050,8 @@ int run() {
     // first. Then the statistics below and the last picture (--frames-dir) are the same as in a run without threads, and
     // the statistics do not read values that the other threads still write.
     if (g_options.sync_pictures) gs::sync_render_thread();
+    iop::async::join();  // PS2_IOP_THREAD: the last IOP job ends before the reports below read the IOP state
+    iop::async::report();
     quick::finish();  // a quick save or a report that is still being written to the disk
     kernel::dump();
     iop::dump();
