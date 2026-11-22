@@ -37,6 +37,9 @@ struct CodegenOptions {
     // The accesses of a hot function that have the same base register get one guard (eerecomp --guard-groups, see
     // group_guards in codegen.cpp). Needs hot_split.
     bool guard_groups = false;
+    // The budget of a hot function is a local variable, not a field of the Cpu (eerecomp --local-budget, see
+    // local_budget in codegen.cpp). Needs hot_split.
+    bool local_budget = false;
 };
 
 struct Translation {

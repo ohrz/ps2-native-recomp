@@ -3,6 +3,7 @@
 #include "ps2/os.hpp"
 
 #include <bit>
+#include <cctype>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -142,6 +143,7 @@ std::string group_macro_ops(const std::string &text) {
 // line the hot function leaves before the line.
 struct SplitCount {
     std::size_t guards = 0, exits = 0, grouped = 0;
+    std::size_t budget_units = 0, budget_calls = 0;
 };
 
 namespace {
@@ -318,9 +320,92 @@ std::string group_guards(const std::string &hot, SplitCount &count) {
     return out;
 }
 
+// The budget of a hot function in a local variable (CodegenOptions::local_budget, option --local-budget of eerecomp).
+// Reason: each block of a hot function loads c.budget, subtracts its cost and stores the result. The compiler must keep
+// the store, because each guard can leave the function. The next block loads the value again.
+// With the pass the hot function uses the local variable "bud". The compiler keeps it in a register. The value goes to
+// the Cpu before each return and before each call that gets the Cpu (statement expressions), and it comes back after
+// the call. The tail call to the slow function at slow_exit gets it from split_hot_slow. The slow function does not
+// change. The arithmetic does not change, thus the result is the same.
+// The inline helpers fpu_compare and mmi:: get the Cpu, but they do not use the budget: they need no copy.
+// The pass returns false for a call with the Cpu that it does not know. Then the caller keeps the old text.
+bool local_budget(std::string &text, std::size_t &calls) {
+    static const std::set<std::string> plain = {"call", "breakpoint", "bad_entry", "dispatch", "syscall", "trap", "stop",
+                                                 "probe", "set_interrupts", "mtc0", "ctc1", "ctc2", "vcallms", "vu0_wait",
+                                                 "mtperf"};
+    static const std::set<std::string> value = {"preempt", "mfc0", "cfc1", "cfc2", "eret", "cpcond0", "vu0_busy", "mfperf"};
+    static const std::regex unit_fn(R"((.*_)?unit_[0-9A-F]{4})");
+    static const std::regex cpu_call(R"(([A-Za-z_][A-Za-z0-9_:]*)\(c[,)])");
+    const auto word = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == ':' || ch == '.'; };
+    std::string out;
+    for (std::size_t a = 0; a < text.size();) {
+        std::size_t b = text.find('\n', a);
+        if (b == std::string::npos) b = text.size();
+        std::string l = text.substr(a, b - a);
+        a = b + 1;
+        for (std::size_t p = 0; (p = l.find("c.budget", p)) != std::string::npos;) {
+            if (p > 0 && word(l[p - 1])) { p += 8; continue; }
+            l.replace(p, 8, "bud");
+            p += 3;
+        }
+        // each return (also a tail call) gives the value to the Cpu first
+        for (std::size_t p = 0; (p = l.find("return", p)) != std::string::npos;) {
+            const std::size_t e = p + 6;
+            if ((p > 0 && word(l[p - 1])) || (e < l.size() && word(l[e]))) { p = e; continue; }
+            std::size_t start = p;
+            static const std::string tail = "[[clang::musttail]] ";
+            if (start >= tail.size() && l.compare(start - tail.size(), tail.size(), tail) == 0) start -= tail.size();
+            int depth = 0;
+            std::size_t end = e;
+            for (; end < l.size(); ++end) {
+                if (l[end] == '(') ++depth;
+                else if (l[end] == ')') --depth;
+                else if (l[end] == ';' && depth == 0) break;
+            }
+            if (end == l.size()) return false;
+            const std::string wrapped = "{ c.budget = bud; " + l.substr(start, end + 1 - start) + " }";
+            l.replace(start, end + 1 - start, wrapped);
+            p = start + wrapped.size();
+        }
+        // each call that gets the Cpu: the value goes to the Cpu before the call and comes back after it
+        for (std::size_t p = 0;;) {
+            std::smatch m;
+            const std::string rest = l.substr(p);
+            if (!std::regex_search(rest, m, cpu_call)) break;
+            const std::size_t at = p + static_cast<std::size_t>(m.position(0));
+            const std::string name = m[1].str();
+            const std::size_t open = at + name.size();
+            if ((at > 0 && word(l[at - 1])) || name == "c" || name.starts_with("mmi::") || name == "fpu_compare" ||
+                (at >= 7 && l.compare(at - 7, 7, "return ") == 0)) {
+                p = open + 1;
+                continue;
+            }
+            const bool is_value = value.contains(name);
+            if (!is_value && !plain.contains(name) && !std::regex_match(name, unit_fn)) return false;
+            int depth = 0;
+            std::size_t close = open;
+            for (; close < l.size(); ++close) {
+                if (l[close] == '(') ++depth;
+                else if (l[close] == ')' && --depth == 0) break;
+            }
+            if (close == l.size()) return false;
+            const std::string expr = l.substr(at, close + 1 - at);
+            const std::string wrapped = is_value ? "({ c.budget = bud; const auto ps2_r = " + expr + "; bud = c.budget; ps2_r; })"
+                                                 : "({ c.budget = bud; " + expr + "; bud = c.budget; })";
+            l.replace(at, close + 1 - at, wrapped);
+            p = at + wrapped.size();
+            ++calls;
+        }
+        out += l;
+        if (b < text.size()) out += '\n';
+    }
+    text = out;
+    return true;
 }
 
-std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count, bool groups) {
+}
+
+std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count, bool groups, bool budget) {
     std::vector<std::string> lines;
     for (std::size_t a = 0; a < text.size();) {
         std::size_t b = text.find('\n', a);
@@ -395,9 +480,19 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
     out += std::format("__attribute__((cold, noinline)) static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
     out += std::format("void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
-    for (std::size_t i = h + 1; i <= s_end; ++i) out += lines[i] + '\n';
-    out += hot;
-    out += std::format("    return;\nslow_exit:\n    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n\n", fn);
+    std::string body;
+    for (std::size_t i = h + 1; i <= s_end; ++i) body += lines[i] + '\n';
+    body += hot + "    return;\n";
+    std::size_t calls = 0;
+    if (budget && local_budget(body, calls)) {
+        ++count.budget_units;
+        count.budget_calls += calls;
+        out += "    std::int32_t bud = c.budget;\n" + body;
+        out += std::format("slow_exit:\n    c.budget = bud;\n    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n\n", fn);
+    } else {
+        out += body;
+        out += std::format("slow_exit:\n    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n\n", fn);
+    }
     out += std::format("static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
     for (std::size_t i = h + 1; i < d; ++i) out += lines[i] + '\n';
     out += "    switch (entry) {\n";
@@ -622,7 +717,7 @@ private:
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
         write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)),
-                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_.guard_groups) : group_macro_ops(out_.str()));
+                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_.guard_groups, options_.local_budget) : group_macro_ops(out_.str()));
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the
@@ -1411,6 +1506,8 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         split.guards += generator.split().guards;
         split.exits += generator.split().exits;
         split.grouped += generator.split().grouped;
+        split.budget_units += generator.split().budget_units;
+        split.budget_calls += generator.split().budget_calls;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
             header << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
@@ -1474,6 +1571,8 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     if (!options.quiet && options.hot_split)
         std::printf("hot split: %zu accesses with a guard, %zu lines that leave the hot function\n", split.guards, split.exits);
     if (!options.quiet && options.guard_groups) std::printf("guard groups: %zu accesses without an own guard\n", split.grouped);
+    if (!options.quiet && options.local_budget)
+        std::printf("local budget: %zu hot functions, %zu calls with a copy of the budget\n", split.budget_units, split.budget_calls);
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }
 

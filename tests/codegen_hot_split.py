@@ -4,6 +4,7 @@
 The hot function has a guard at each memory access and no call of a slow path. It leaves with a tail call to the slow
 function, which starts again at the access. Without the option the output does not change.
 With --guard-groups, the accesses of a straight sequence that have the same base register get one guard.
+With --local-budget, the hot function keeps the budget in a local variable and gives it to the Cpu at each exit and call.
 No game data is used by this fixture.
 """
 from pathlib import Path
@@ -111,7 +112,29 @@ with tempfile.TemporaryDirectory(prefix='ps2-codegen-test-') as temp:
     assert 'hld32(PS2_HOT_G((c.r[4].w[0]), 0u, 91u, 1u))' in hot_groups, 'the first access does not have the range of the group'
     assert hot_groups.count('PS2_HOT') == guards, 'the group pass changed the number of the accesses'
     assert slow_groups == slow, 'the group pass changed the slow function'
-    for out in ('plain', 'split', 'groups'):
+    # the budget in a local variable of the hot function: the Cpu gets it before each return and each call with the Cpu
+    report = translate(work, 'budget', '--hot-split', '--guard-groups', '--local-budget')
+    found = re.search(r'local budget: (\d+) hot functions, (\d+) calls with a copy of the budget', report)
+    assert found and int(found.group(1)) == 1, report
+    copied = int(found.group(2))
+    text = (work / 'budget' / 'unit_0000.cpp').read_text()
+    at = text.index('\nvoid unit_0000(PS2_NE Cpu &__restrict c, ')
+    end = text.index('slow_exit:', at)
+    hot_budget, slow_budget = text[at:end], text[text.index('static void unit_0000_slow(', end):]
+    assert 'std::int32_t bud = c.budget;\ndispatch_entry:' in hot_budget, 'the hot function does not load the budget'
+    assert 'c.budget -=' not in hot_budget and 'bud -= ' in hot_budget, 'the hot function changes the budget in the Cpu'
+    assert 'slow_exit:\n    c.budget = bud;\n    [[clang::musttail]] return unit_0000_slow(' in text, 'the slow function gets an old budget'
+    for found in re.finditer(r'(\[\[clang::musttail\]\] )?return\b', hot_budget):
+        before = hot_budget[:found.start()]
+        assert before.endswith('{ c.budget = bud; '), 'a return of the hot function does not store the budget'
+    calls = re.findall(r'\b(unit_[0-9A-F]{4}|preempt|call|dispatch|bad_entry)\(c[,)]', hot_budget)
+    copies = re.findall(r'\(\{ c\.budget = bud; (?:const auto ps2_r = )?(unit_[0-9A-F]{4}|preempt|call|dispatch|bad_entry)\(c[,)]', hot_budget)
+    returns = re.findall(r'return (unit_[0-9A-F]{4}|dispatch)\(c[,)]', hot_budget)
+    assert len(calls) == len(copies) + len(returns) and len(copies) == copied > 0, \
+        f'{len(calls)} calls with the Cpu, {len(copies)} with a copy of the budget, {len(returns)} tail calls, report {copied}'
+    assert slow_budget == slow_groups, 'the budget pass changed the slow function'
+    assert hot_budget.count('PS2_HOT') == guards, 'the budget pass changed the accesses'
+    for out in ('plain', 'split', 'groups', 'budget'):
         subprocess.run([compiler, '-std=c++20', '-fsyntax-only', '-Werror', '-I' + str(root / 'runtime/include'),
                         '-I' + str(work / out), *map(str, (work / out).glob('*.cpp'))], check=True)
 print(f'Hot split regression passed ({guards} guards)')
