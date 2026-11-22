@@ -85,7 +85,8 @@ else()
         runtime/src/iop/io.cpp
         runtime/src/iop/cdvd.cpp
         runtime/src/iop/sif.cpp
-        runtime/src/iop/cdvdfsv.cpp)
+        runtime/src/iop/cdvdfsv.cpp
+        runtime/src/iop/thread.cpp)
     target_compile_options(ps2runtime PRIVATE -Wall -Wextra)
     if(NOT EMSCRIPTEN)
         # Vector programs the build does not know are compiled while the game runs (runtime/src/vu_live.cpp, docs/vu-live.md): the
