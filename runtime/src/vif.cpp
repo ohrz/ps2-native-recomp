@@ -638,6 +638,37 @@ std::size_t run_dry(const std::uint32_t *words, std::size_t count, std::uint64_t
     return pos;
 }
 
+// A DMA block often ends with a command word (the tag of a REF chain) and the next block holds the data of the command. Then
+// `pending` holds the command, and the original path copies the next block into `pending` before the dry run. This does the
+// command as run_dry() does, with the data in `words`, and gives the number of words of `words` that it used:
+//   - UNPACK: the dry run does not read the data. `pending` can also hold a part of the data.
+//   - Other commands (DIRECT, MPG, STROW and the other ones): `pending` holds only the command, and `words` holds all its data.
+// The state, the history and the counts are the same as after the copy and process(). Otherwise it gives `count` + 1.
+std::size_t finish_dry(Unit &u, const std::uint32_t *words, std::uint32_t count, std::uint64_t base) {
+    const std::uint32_t cmd = u.pending[0];
+    const std::uint32_t op = cmd >> 24;
+    History &h = g_hist[1];
+    if ((op & 0xE0u) == 0x60u && u.mode < 2) {
+        const std::uint32_t num = (cmd >> 16) & 0xFFu;
+        const std::uint32_t need = unpack_words(cmd, u, num ? num : 256u);
+        const std::size_t have = u.pending.size() - 1;
+        if (have > need || need - have > count) return std::size_t{count} + 1;
+        h.last[h.head++ & 7u] = {cmd, need, base};
+        u.num = 0;
+        u.code = cmd;
+        ++g_commands[1][op];
+        u.pending.clear();
+        return need - have;
+    }
+    if (u.pending.size() != 1) return std::size_t{count} + 1;
+    const std::uint32_t need = data_words(cmd, u);
+    if (need > count) return std::size_t{count} + 1;
+    h.last[h.head++ & 7u] = {cmd, need, base};
+    u.pending.clear();
+    execute(1, cmd, words, Ctx{u, false, true});
+    return need;
+}
+
 // `base` is the stream position of words[0], for the history.
 std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
     const bool vu_thread = on_vu_thread();
@@ -741,9 +772,18 @@ void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
     }
     Unit &u = state(unit);
     g_hist[hist_index(unit)].received += count;
+    std::size_t first = 0;
+    if (!u.pending.empty() && !u.stalled && shadow(unit)) {
+        const std::size_t used = finish_dry(u, words, count, g_hist[1].received - count - u.pending.size());
+        if (used <= count) first = used;
+    }
     if (u.pending.empty() && !u.stalled) {
-        const std::size_t pos = run(unit, words, count, g_hist[hist_index(unit)].received - count);
+        const std::size_t pos = first + run(unit, words + first, count - first, g_hist[hist_index(unit)].received - count + first);
         if (pos < count) u.pending.assign(words + pos, words + count);
+        return;
+    }
+    if (first) {  // the command of finish_dry() stalled the unit: the rest waits, as after process()
+        u.pending.assign(words + first, words + count);
         return;
     }
     const std::size_t old = u.pending.size();
