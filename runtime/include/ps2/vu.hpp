@@ -209,16 +209,20 @@ PS2_VU_SIMD_INLINE bool high_result(u4 r) {
 }
 // Clears the bits of the operand with the smaller exponent that fp::add loses: d - 1 bits for an exponent difference d of
 // 1 to 24, the full operand (the result is +0) for d of 25 or more. The other operand is not zero then.
-// xa and xb have no sign bit, thus the exponent is the top byte and the unsigned order is the order of the absolute values.
+// Byte 0 of x >> 23 is the exponent (byte 1 holds the sign). UQSUB on the bytes gives in byte 0 the amount d by which the
+// exponent of an operand is smaller than the other one (0 for the larger one). The table gives for d the shift of a mask
+// of low bits (USHL of all ones with a negative count is a right shift): -32 (no bit) for d 0 and 1, d - 33 (d - 1 bits)
+// for d 2 to 24, 0 (all bits) for d 25 to 31. TBL gives 0 (all bits) for an index of 32 or more. USHL reads only byte 0
+// of the count. The A53 does a 128-bit vector instruction in two clocks: this form has 10 instructions, the form
+// before had 14 (a micro benchmark on the ZCU106: add with cut 20.2 ns against 24.4 ns).
+alignas(16) inline constexpr std::int8_t kCutShift[32] = {-32, -32, -31, -30, -29, -28, -27, -26, -25, -24, -23, -22, -21, -20, -19, -18,
+                                                          -17, -16, -15, -14, -13, -12, -11, -10, -9, 0, 0, 0, 0, 0, 0, 0};
 PS2_VU_SIMD_INLINE void cut(u4 &a, u4 &b) {
-    const uint32x4_t xa = vshlq_n_u32((uint32x4_t)a, 1), xb = vshlq_n_u32((uint32x4_t)b, 1);
-    const uint32x4_t d = vshrq_n_u32(vreinterpretq_u32_u8(vabdq_u8(vreinterpretq_u8_u32(xa), vreinterpretq_u8_u32(xb))), 24);
-    const uint32x4_t lost = vqsubq_u32(d, vdupq_n_u32(1u));
-    // The shift count of a lane with d above 24 can be wrong for USHL (a signed byte): vbicq clears these lanes.
-    const uint32x4_t keep = vbicq_u32(vshlq_u32(vdupq_n_u32(~0u), vreinterpretq_s32_u32(lost)), vcgtq_u32(d, vdupq_n_u32(24u)));
-    const uint32x4_t a_small = vcgtq_u32(xb, xa);  // equal exponents: keep has all bits, the side has no effect
-    a = (u4)vandq_u32((uint32x4_t)a, vornq_u32(keep, a_small));
-    b = (u4)vandq_u32((uint32x4_t)b, vorrq_u32(keep, a_small));
+    const uint8x16x2_t table = vld1q_u8_x2(reinterpret_cast<const std::uint8_t *>(kCutShift));
+    const uint8x16_t ea = vreinterpretq_u8_u32(vshrq_n_u32((uint32x4_t)a, 23)), eb = vreinterpretq_u8_u32(vshrq_n_u32((uint32x4_t)b, 23));
+    const uint8x16_t sa = vqtbl2q_u8(table, vqsubq_u8(eb, ea)), sb = vqtbl2q_u8(table, vqsubq_u8(ea, eb));
+    a = (u4)vbicq_u32((uint32x4_t)a, vshlq_u32(vdupq_n_u32(~0u), vreinterpretq_s32_u8(sa)));
+    b = (u4)vbicq_u32((uint32x4_t)b, vshlq_u32(vdupq_n_u32(~0u), vreinterpretq_s32_u8(sb)));
 }
 PS2_VU_SIMD_INLINE std::uint64_t fpcr_rz() {
     std::uint64_t old;
@@ -297,13 +301,11 @@ typedef float f2 __attribute__((vector_size(8)));
 PS2_VU_SIMD_INLINE u2 splat2(std::uint32_t x) { return u2{x, x}; }
 PS2_VU_SIMD_INLINE u2 high_mask2(u2 r) { return (u2)vcge_u32(vshl_n_u32((uint32x2_t)r, 1), vdup_n_u32(0xFE000000u)); }
 PS2_VU_SIMD_INLINE void cut2(u2 &a, u2 &b) {  // cut for two lanes
-    const uint32x2_t xa = vshl_n_u32((uint32x2_t)a, 1), xb = vshl_n_u32((uint32x2_t)b, 1);
-    const uint32x2_t d = vshr_n_u32(vreinterpret_u32_u8(vabd_u8(vreinterpret_u8_u32(xa), vreinterpret_u8_u32(xb))), 24);
-    const uint32x2_t lost = vqsub_u32(d, vdup_n_u32(1u));
-    const uint32x2_t keep = vbic_u32(vshl_u32(vdup_n_u32(~0u), vreinterpret_s32_u32(lost)), vcgt_u32(d, vdup_n_u32(24u)));
-    const uint32x2_t a_small = vcgt_u32(xb, xa);
-    a = (u2)vand_u32((uint32x2_t)a, vorn_u32(keep, a_small));
-    b = (u2)vand_u32((uint32x2_t)b, vorr_u32(keep, a_small));
+    const uint8x16x2_t table = vld1q_u8_x2(reinterpret_cast<const std::uint8_t *>(kCutShift));
+    const uint8x8_t ea = vreinterpret_u8_u32(vshr_n_u32((uint32x2_t)a, 23)), eb = vreinterpret_u8_u32(vshr_n_u32((uint32x2_t)b, 23));
+    const uint8x8_t sa = vqtbl2_u8(table, vqsub_u8(eb, ea)), sb = vqtbl2_u8(table, vqsub_u8(ea, eb));
+    a = (u2)vbic_u32((uint32x2_t)a, vshl_u32(vdup_n_u32(~0u), vreinterpret_s32_u8(sa)));
+    b = (u2)vbic_u32((uint32x2_t)b, vshl_u32(vdup_n_u32(~0u), vreinterpret_s32_u8(sb)));
 }
 PS2_VU_SIMD_INLINE u2 add2d(u2 &h, u2 a, u2 b) {
     u2 ca = a, cb = b;
