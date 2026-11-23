@@ -72,7 +72,15 @@ void write_if_changed(const fs::path &path, const std::string &text) {
 // pass finds lines with two or more macro instructions and only integer lines between them. The group sets the mode one
 // time (vu::fpcr_on, vu::fpcr_off) and calls the operations without the switch (suffix _rz). The memory lines change to
 // ld128_rz and st128_rz, which give the old FPCR to the slow path. A label, a branch or a call ends a group.
-std::string group_macro_ops(const std::string &text) {
+//
+// defer (CodegenOptions::defer_high, eerecomp --defer-high): each _rz operation checks its result for a high exponent
+// (254 or 255) and has a branch to the exact form. The check moves a vector value to an integer register, and the A53
+// waits for it at each operation. With defer, a segment of two or more operations between the memory lines of a group
+// uses the _rzd forms: they collect the high lanes of dest in ps2_hi and have no branch. The segment keeps a copy of
+// each register that it writes. At its end vu::redo checks ps2_hi (and the flags) one time. If it is true, the segment
+// sets the copies again and runs again with the _rz forms. A segment has no memory access, no call and no branch,
+// thus it can run two times.
+std::string group_macro_ops(const std::string &text, bool defer) {
     static const std::regex op(R"(^    vu::(add|addbc|sub|subbc|mul|mulbc|madd|maddbc|msub|msubbc|adda|addabc|suba|subabc|mula|mulabc|madda|maddabc|msuba|msubabc|opmula|opmsub)\(c\.vu0, (.*)$)");
     static const std::regex mem(R"(^    (ld128|st128)\((.*)$)");
     // an access of a hot function (split_hot_slow): it has no slow path, only its guard changes
@@ -95,7 +103,56 @@ std::string group_macro_ops(const std::string &text) {
         else if (std::regex_match(lines[i], hmem)) kind[i] = HotMem;
         else if (std::regex_match(lines[i], plain)) kind[i] = Plain;
     }
+    // The register that a line of a segment writes (for the copy of a deferred segment)
+    static const std::regex acc_op(R"(^    vu::(adda|addabc|suba|subabc|mula|mulabc|madda|maddabc|msuba|msubabc|opmula)\(c\.vu0, )");
+    static const std::regex fd_op(R"(^    vu::\w+\(c\.vu0, (\d+)u, (\d+)u, )");
+    static const std::regex opmsub_op(R"(^    vu::opmsub\(c\.vu0, (\d+)u, )");
+    static const std::regex w_vf(R"(^    c\.vu0\.vf\[(\d+)\] = )");
+    static const std::regex w_r(R"(^    (?:set32\()?c\.r\[(\d+)\])");
+    static const std::regex w_move(R"(^    vu::move\(c\.vu0, \d+u, (\d+)u, )");
+    const auto written = [&](const std::string &l) -> std::string {
+        std::smatch w;
+        if (std::regex_search(l, w, acc_op)) return "c.vu0.acc";
+        if (std::regex_search(l, w, opmsub_op)) return std::format("c.vu0.vf[{}]", w[1].str());
+        if (std::regex_search(l, w, w_move)) return std::format("c.vu0.vf[{}]", w[1].str());
+        if (std::regex_search(l, w, fd_op)) return std::format("c.vu0.vf[{}]", w[2].str());
+        if (std::regex_search(l, w, w_vf)) return std::format("c.vu0.vf[{}]", w[1].str());
+        if (std::regex_search(l, w, w_r)) return std::format("c.r[{}]", w[1].str());
+        return {};
+    };
+    const auto rz_line = [&](const std::string &l) {
+        std::smatch o;
+        return std::regex_match(l, o, op) ? std::format("    vu::{}_rz(c.vu0, {}", o[1].str(), o[2].str()) : l;
+    };
+    // a segment of a group: the lines [a, b) with only Op and Plain lines
     std::string out;
+    const auto segment = [&](std::size_t a, std::size_t b) {
+        std::size_t ops = 0;
+        std::vector<std::string> regs;
+        bool known = true;
+        for (std::size_t j = a; j < b; ++j) {
+            if (kind[j] == Op) ++ops;
+            const std::string r = written(lines[j]);
+            if (r.empty()) known = false;
+            else if (std::find(regs.begin(), regs.end(), r) == regs.end()) regs.push_back(r);
+        }
+        if (!defer || ops < 2 || !known) {
+            for (std::size_t j = a; j < b; ++j) out += rz_line(lines[j]) + '\n';
+            return;
+        }
+        std::string copy, restore;
+        for (std::size_t k = 0; k < regs.size(); ++k) {
+            copy += std::format("{}ps2_s{} = {}", k ? ", " : "", k, regs[k]);
+            restore += std::format(" {} = ps2_s{};", regs[k], k);
+        }
+        out += std::format("    {{ vu::Hi ps2_hi{{}}; const auto {};\n", copy);
+        std::smatch o;
+        for (std::size_t j = a; j < b; ++j)
+            out += (kind[j] == Op && std::regex_match(lines[j], o, op) ? std::format("    vu::{}_rzd(ps2_hi, c.vu0, {}", o[1].str(), o[2].str()) : lines[j]) + '\n';
+        out += std::format("    if (vu::redo(ps2_hi)) [[unlikely]] {{{}\n", restore);
+        for (std::size_t j = a; j < b; ++j) out += rz_line(lines[j]) + '\n';
+        out += "    } }\n";
+    };
     std::smatch m;
     for (std::size_t i = 0; i < lines.size();) {
         if (kind[i] != Op) {
@@ -112,12 +169,16 @@ std::string group_macro_ops(const std::string &text) {
             continue;
         }
         out += "    { const std::uint64_t fpcr_old = vu::fpcr_on();\n";
+        std::size_t from = i;
         for (std::size_t j = i; j <= last; ++j) {
-            if (kind[j] == Op && std::regex_match(lines[j], m, op)) out += std::format("    vu::{}_rz(c.vu0, {}\n", m[1].str(), m[2].str());
-            else if (kind[j] == Mem && std::regex_match(lines[j], m, mem)) out += std::format("    vu::{}_rz(fpcr_old, {}\n", m[1].str(), m[2].str());
+            if (kind[j] != Mem && kind[j] != HotMem) continue;
+            segment(from, j);
+            from = j + 1;
+            if (kind[j] == Mem && std::regex_match(lines[j], m, mem)) out += std::format("    vu::{}_rz(fpcr_old, {}\n", m[1].str(), m[2].str());
             else if (kind[j] == HotMem && std::regex_match(lines[j], m, hmem)) out += std::format("    {}(PS2_HOT{}_RZ({}\n", m[1].str(), m[2].str(), m[3].str());
             else out += lines[j] + '\n';
         }
+        segment(from, last + 1);
         out += "    vu::fpcr_off(fpcr_old); }\n";
         i = last + 1;
     }
@@ -452,7 +513,7 @@ bool local_budget(std::string &text, std::size_t &calls) {
 std::string hot_inline(const std::string &hot, const std::set<std::string> &keys, bool all, std::size_t &count) {
     static const std::regex op(
         R"((^    |\{ |; )(vu::(add|addbc|sub|subbc|mul|mulbc|madd|maddbc|msub|msubbc|adda|addabc|suba|subabc|mula|mulabc|)"
-        R"(madda|maddabc|msuba|msubabc|opmula|opmsub)(_rz)?\(c\.vu0, |(c\.f\[\d+\]|c\.facc) = fp::(ee::add|ee::sub|ee::mul|)"
+        R"(madda|maddabc|msuba|msubabc|opmula|opmsub)(_rz\(|_rzd\(ps2_hi, |\()c\.vu0, |(c\.f\[\d+\]|c\.facc) = fp::(ee::add|ee::sub|ee::mul|)"
         R"(ee::madd|ee::msub|ee::div|cvt_s_w|cvt_w_s)\())");
     static const std::regex label_line(R"(^([A-Za-z_][A-Za-z0-9_]*):$)");
     static const std::regex branch(R"(\bgoto (?!slow_exit\b)|\breturn\b)");
@@ -497,7 +558,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
         a = b + 1;
     }
     const std::string head = std::format("void {}(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{", fn);
-    const auto fail = [&] { return group_macro_ops(text); };
+    const auto fail = [&] { return group_macro_ops(text, false); };
     std::size_t h = 0;
     while (h < lines.size() && lines[h] != head) ++h;
     if (h == lines.size()) return fail();
@@ -556,7 +617,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
     if (number == 0) return fail();
 
     // the macro groups of the hot function: the guard of an access in a group sets the old FPCR before it leaves
-    hot = group_macro_ops(hot);
+    hot = group_macro_ops(hot, options.defer_high);
     std::set<int> bases;
     if (groups) hot = group_guards(hot, count, options.group_base, bases);
     if (options.hot_inline_all || !options.hot_inline.empty()) hot = hot_inline(hot, options.hot_inline, options.hot_inline_all, count.inlined);
@@ -807,7 +868,7 @@ private:
         if (falls) exit_to(end);
         out_ << "}\n\n}\n";
         write_if_changed(ps2::os::path(options_.output) / std::format("{}.cpp", unit_name(u)),
-                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_) : group_macro_ops(out_.str()));
+                         options_.hot_split ? split_hot_slow(out_.str(), unit_name(u), split_, options_) : group_macro_ops(out_.str(), false));
     }
 
     // A labelled delay slot is something the code can be entered at, so the branch in front of it skips it with a goto to the

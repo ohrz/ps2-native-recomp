@@ -47,6 +47,9 @@ struct CodegenOptions {
     // hot_inline in codegen.cpp). A key is "<label> <segment>". hot_inline_all marks all segments. Needs hot_split.
     std::set<std::string> hot_inline;
     bool hot_inline_all = false;
+    // A segment of VU0 macro operations checks the high results one time, not at each operation (eerecomp --defer-high,
+    // see group_macro_ops in codegen.cpp). Needs hot_split.
+    bool defer_high = false;
 };
 
 struct Translation {

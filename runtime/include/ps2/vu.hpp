@@ -199,7 +199,8 @@ PS2_VU_SIMD_INLINE u4 mul4_exact(u4 a, u4 b) {
 //   with the exponent 255. On the A53 an input with the exponent 255 gives a result with the exponent 255 (infinity or NaN), and
 //   an overflow gives the largest finite float (exponent 254) in this mode. Thus a result with an exponent of 254 or more in a
 //   lane (high_result) goes to the exact form (add4_exact, mul4_exact). All other results have the bits of the VU. One check
-//   of the result replaces the checks of the two input exponents. These results do not occur in the GoW2 fight.
+//   of the result replaces the checks of the two input exponents. In the GoW2 fight 0.36 % of the operations have such a
+//   result in a lane, but only 0.006 % in a lane of dest (KNOWLEDGE K275 of fpga-recomp).
 // The FPCR has the mode only between the two MSR instructions. The "+w" operands tie the float operation to them, so the compiler
 // cannot move it out. Use these functions only in functions that have no other float operation (the macro instructions).
 // Test: tests/vu_macro_simd.cpp (special values and random pairs against fp::add and fp::mul).
@@ -267,12 +268,37 @@ PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) {
     if (__builtin_expect(high_result((u4)r), 0)) return mul4_exact(a, b);
     return (u4)r;
 }
+// Deferred check (eerecomp --defer-high): add4d and mul4d do not branch on a high result. They set the lanes of the high
+// results in h, and the caller checks h one time for a segment of operations (redo). The caller must have set the mode.
+PS2_VU_SIMD_INLINE u4 high_mask(u4 r) { return (u4)vcgeq_u32(vshlq_n_u32((uint32x4_t)r, 1), vdupq_n_u32(0xFE000000u)); }
+PS2_VU_SIMD_INLINE u4 add4d(u4 &h, u4 a, u4 b) {
+    u4 ca = a, cb = b;
+    cut(ca, cb);
+    f4 fa = (f4)ca, fb = (f4)cb;
+    asm volatile("" : "+w"(fa), "+w"(fb));
+    f4 r = fa + fb;
+    asm volatile("" : "+w"(r));
+    h |= high_mask((u4)r);
+    return (u4)r;
+}
+PS2_VU_SIMD_INLINE u4 mul4d(u4 &h, u4 a, u4 b) {
+    f4 fa = (f4)a, fb = (f4)b;
+    asm volatile("" : "+w"(fa), "+w"(fb));
+    f4 r = fa * fb;
+    asm volatile("" : "+w"(r));
+    h |= high_mask((u4)r);
+    return (u4)r;
+}
 #else
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) { return add4_exact(a, b); }
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 mul4(u4 a, u4 b) { return mul4_exact(a, b); }
+// The exact forms have no high result: h does not change.
+PS2_VU_SIMD_INLINE u4 add4d(u4 &, u4 a, u4 b) { return add4_exact(a, b); }
+PS2_VU_SIMD_INLINE u4 mul4d(u4 &, u4 a, u4 b) { return mul4_exact(a, b); }
 #endif
+PS2_VU_SIMD_INLINE u4 sub4d(u4 &h, u4 a, u4 b) { return add4d(h, a, b ^ 0x80000000u); }
 
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 sub4(u4 a, u4 b) { return add4<S>(a, b ^ 0x80000000u); }
@@ -321,6 +347,17 @@ PS2_INLINE_HELPER void arith4_acc(PS2_NE Vu0Regs &v, unsigned dest, simd::u4 val
     v.acc = simd::to_reg(r);
 }
 PS2_INLINE_HELPER simd::u4 vf4(PS2_NE const Vu0Regs &v, unsigned i) { return simd::load(v.vf[i]); }
+// The deferred forms (_rzd): no flags, and the high lanes h of the lanes of dest go into hi. A lane outside dest does not
+// change fd, thus its high result has no effect. h is a reference: the value argument sets it before the body reads it.
+PS2_INLINE_HELPER void arith4d(simd::u4 &hi, const simd::u4 &h, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, simd::u4 value) {
+    hi |= h & (simd::u4)simd::dest_mask(dest);
+    const simd::u4 r = simd::sel(simd::dest_mask(dest), value, simd::load(v.vf[fd]));
+    if (fd) v.vf[fd] = simd::to_reg(r);
+}
+PS2_INLINE_HELPER void arith4_accd(simd::u4 &hi, const simd::u4 &h, PS2_NE Vu0Regs &v, unsigned dest, simd::u4 value) {
+    hi |= h & (simd::u4)simd::dest_mask(dest);
+    v.acc = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.acc)));
+}
 // One copy of each instruction for the whole program: the generated units call them at about 16000 places.
 // PS2_VU_MACRO_INLINE=1 (for a PGO build): the compiler can inline them where the profile shows hot calls. On the
 // ZCU106 (fight of GoW2) this gave 1.17 ms less CPU time on the emulation thread for each frame.
@@ -410,6 +447,99 @@ template <bool S = true>
 PS2_VU_MACRO_OP void opmula(PS2_NE Vu0Regs &v, unsigned fs, unsigned ft) { arith4_acc(v, 14u, outer4<S>(v, fs, ft)); }
 template <bool S = true>
 PS2_VU_MACRO_OP void opmsub(PS2_NE Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) { arith4(v, 14u, fd, simd::sub4<S>(simd::load(v.acc), outer4<S>(v, fs, ft))); }
+PS2_INLINE_HELPER simd::u4 outer4d(simd::u4 &h, PS2_NE const Vu0Regs &v, unsigned fs, unsigned ft) {
+    const simd::u4 s = vf4(v, fs), t = vf4(v, ft);
+    return simd::mul4d(h, __builtin_shufflevector(s, s, 1, 2, 0, 3), __builtin_shufflevector(t, t, 2, 0, 1, 3));
+}
+// The deferred forms of the operations (eerecomp --defer-high, codegen.cpp group_macro_ops). The mode is set (as _rz).
+PS2_VU_MACRO_OP void add_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::add4d(h, vf4(v, fs), vf4(v, ft)));
+}
+PS2_VU_MACRO_OP void addbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::add4d(h, vf4(v, fs), simd::splat(t)));
+}
+PS2_VU_MACRO_OP void sub_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::sub4d(h, vf4(v, fs), vf4(v, ft)));
+}
+PS2_VU_MACRO_OP void subbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::sub4d(h, vf4(v, fs), simd::splat(t)));
+}
+PS2_VU_MACRO_OP void mul_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::mul4d(h, vf4(v, fs), vf4(v, ft)));
+}
+PS2_VU_MACRO_OP void mulbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::mul4d(h, vf4(v, fs), simd::splat(t)));
+}
+PS2_VU_MACRO_OP void madd_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void maddbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
+}
+PS2_VU_MACRO_OP void msub_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void msubbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4d(hi, h, v, dest, fd, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
+}
+PS2_VU_MACRO_OP void adda_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::add4d(h, vf4(v, fs), vf4(v, ft)));
+}
+PS2_VU_MACRO_OP void addabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::add4d(h, vf4(v, fs), simd::splat(t)));
+}
+PS2_VU_MACRO_OP void suba_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::sub4d(h, vf4(v, fs), vf4(v, ft)));
+}
+PS2_VU_MACRO_OP void subabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::sub4d(h, vf4(v, fs), simd::splat(t)));
+}
+PS2_VU_MACRO_OP void mula_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::mul4d(h, vf4(v, fs), vf4(v, ft)));
+}
+PS2_VU_MACRO_OP void mulabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::mul4d(h, vf4(v, fs), simd::splat(t)));
+}
+PS2_VU_MACRO_OP void madda_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void maddabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
+}
+PS2_VU_MACRO_OP void msuba_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
+}
+PS2_VU_MACRO_OP void msubabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, dest, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
+}
+PS2_VU_MACRO_OP void opmula_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4_accd(hi, h, v, 14u, outer4d(h, v, fs, ft));
+}
+PS2_VU_MACRO_OP void opmsub_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned fd, unsigned fs, unsigned ft) {
+    simd::u4 h{};
+    arith4d(hi, h, v, 14u, fd, simd::sub4d(h, simd::load(v.acc), outer4d(h, v, fs, ft)));
+}
 #else
 inline void add(PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
     arith(v, dest, fd, [&](int i) { return fp::add(v.vf[fs].w[i], v.vf[ft].w[i]); });
@@ -586,6 +716,72 @@ inline constexpr auto &msuba_rz = msuba;
 inline constexpr auto &msubabc_rz = msubabc;
 inline constexpr auto &opmula_rz = opmula;
 inline constexpr auto &opmsub_rz = opmsub;
+#endif
+
+// A segment of deferred operations (eerecomp --defer-high, codegen.cpp group_macro_ops). The generated code keeps a copy
+// of each register that the segment writes, runs the _rzd forms, then calls redo. If redo is true, the code sets the
+// copies again and runs the segment again with the _rz forms. These give the bits of the console also for a high result,
+// and the flags. The _rzd forms do not make the flags, thus a segment runs again while the flags are on.
+#if defined(PS2_VU_MACRO_SIMD)
+using Hi = simd::u4;
+inline bool redo(const Hi &hi) {
+#if defined(PS2_VU_REDO_ALWAYS)  // test: each segment runs two times
+    (void)hi;
+    return true;
+#elif defined(__aarch64__)
+    return __builtin_expect(vmaxvq_u32((uint32x4_t)hi) != 0u, 0) || __builtin_expect(g_macro_flags, 0);
+#else
+    return (hi[0] | hi[1] | hi[2] | hi[3]) != 0u || g_macro_flags;
+#endif
+}
+#else
+// The _rzd forms are the full operations: there is nothing to do again.
+struct Hi {};
+inline bool redo(const Hi &) { return false; }
+template <typename... A>
+inline void add_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { add(v, a...); }
+template <typename... A>
+inline void addbc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { addbc(v, a...); }
+template <typename... A>
+inline void sub_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { sub(v, a...); }
+template <typename... A>
+inline void subbc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { subbc(v, a...); }
+template <typename... A>
+inline void mul_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { mul(v, a...); }
+template <typename... A>
+inline void mulbc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { mulbc(v, a...); }
+template <typename... A>
+inline void madd_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { madd(v, a...); }
+template <typename... A>
+inline void maddbc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { maddbc(v, a...); }
+template <typename... A>
+inline void msub_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { msub(v, a...); }
+template <typename... A>
+inline void msubbc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { msubbc(v, a...); }
+template <typename... A>
+inline void adda_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { adda(v, a...); }
+template <typename... A>
+inline void addabc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { addabc(v, a...); }
+template <typename... A>
+inline void suba_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { suba(v, a...); }
+template <typename... A>
+inline void subabc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { subabc(v, a...); }
+template <typename... A>
+inline void mula_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { mula(v, a...); }
+template <typename... A>
+inline void mulabc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { mulabc(v, a...); }
+template <typename... A>
+inline void madda_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { madda(v, a...); }
+template <typename... A>
+inline void maddabc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { maddabc(v, a...); }
+template <typename... A>
+inline void msuba_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { msuba(v, a...); }
+template <typename... A>
+inline void msubabc_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { msubabc(v, a...); }
+template <typename... A>
+inline void opmula_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { opmula(v, a...); }
+template <typename... A>
+inline void opmsub_rzd(Hi &, PS2_NE Vu0Regs &v, A... a) { opmsub(v, a...); }
 #endif
 
 inline void abs(PS2_NE Vu0Regs &v, unsigned dest, unsigned ft, unsigned fs) {
