@@ -289,6 +289,41 @@ PS2_VU_SIMD_INLINE u4 mul4d(u4 &h, u4 a, u4 b) {
     h |= high_mask((u4)r);
     return (u4)r;
 }
+// Two lanes (64-bit vectors) for an operation whose dest has only lanes of one half (x and y, or z and w). The A53 does
+// a 64-bit vector instruction in one clock and a 128-bit vector instruction in two. The bits are those of add4d and mul4d.
+typedef std::uint32_t u2 __attribute__((vector_size(8)));
+typedef std::int32_t i2 __attribute__((vector_size(8)));
+typedef float f2 __attribute__((vector_size(8)));
+PS2_VU_SIMD_INLINE u2 splat2(std::uint32_t x) { return u2{x, x}; }
+PS2_VU_SIMD_INLINE u2 high_mask2(u2 r) { return (u2)vcge_u32(vshl_n_u32((uint32x2_t)r, 1), vdup_n_u32(0xFE000000u)); }
+PS2_VU_SIMD_INLINE void cut2(u2 &a, u2 &b) {  // cut for two lanes
+    const uint32x2_t xa = vshl_n_u32((uint32x2_t)a, 1), xb = vshl_n_u32((uint32x2_t)b, 1);
+    const uint32x2_t d = vshr_n_u32(vreinterpret_u32_u8(vabd_u8(vreinterpret_u8_u32(xa), vreinterpret_u8_u32(xb))), 24);
+    const uint32x2_t lost = vqsub_u32(d, vdup_n_u32(1u));
+    const uint32x2_t keep = vbic_u32(vshl_u32(vdup_n_u32(~0u), vreinterpret_s32_u32(lost)), vcgt_u32(d, vdup_n_u32(24u)));
+    const uint32x2_t a_small = vcgt_u32(xb, xa);
+    a = (u2)vand_u32((uint32x2_t)a, vorn_u32(keep, a_small));
+    b = (u2)vand_u32((uint32x2_t)b, vorr_u32(keep, a_small));
+}
+PS2_VU_SIMD_INLINE u2 add2d(u2 &h, u2 a, u2 b) {
+    u2 ca = a, cb = b;
+    cut2(ca, cb);
+    f2 fa = (f2)ca, fb = (f2)cb;
+    asm volatile("" : "+w"(fa), "+w"(fb));
+    f2 r = fa + fb;
+    asm volatile("" : "+w"(r));
+    h |= high_mask2((u2)r);
+    return (u2)r;
+}
+PS2_VU_SIMD_INLINE u2 mul2d(u2 &h, u2 a, u2 b) {
+    f2 fa = (f2)a, fb = (f2)b;
+    asm volatile("" : "+w"(fa), "+w"(fb));
+    f2 r = fa * fb;
+    asm volatile("" : "+w"(r));
+    h |= high_mask2((u2)r);
+    return (u2)r;
+}
+PS2_VU_SIMD_INLINE u2 sub2d(u2 &h, u2 a, u2 b) { return add2d(h, a, b ^ 0x80000000u); }
 #else
 template <bool S = true>
 PS2_VU_SIMD_INLINE u4 add4(u4 a, u4 b) { return add4_exact(a, b); }
@@ -358,6 +393,35 @@ PS2_INLINE_HELPER void arith4_accd(simd::u4 &hi, const simd::u4 &h, PS2_NE Vu0Re
     hi |= h & (simd::u4)simd::dest_mask(dest);
     v.acc = simd::to_reg(simd::sel(simd::dest_mask(dest), value, simd::load(v.acc)));
 }
+#if defined(__aarch64__)
+// The two-lane forms of the deferred operations. PS2_VU_HALF(dest): 0 if dest has only x and y, 2 if dest has only z and
+// w, else -1 (four lanes). The units give dest as a constant: in an inlined operation the choice has no cost. (Clang
+// makes __builtin_constant_p false in a function that is not always_inline, thus the test is on the value.)
+#define PS2_VU_HALF(dest) (((dest) & 3u) == 0u ? 0 : ((dest) & 12u) == 0u ? 2 : -1)
+PS2_INLINE_HELPER simd::u2 load2(const Reg128 &r, int o) {
+    simd::u2 v;
+    std::memcpy(&v, &r.w[o], 8);
+    return v;
+}
+PS2_INLINE_HELPER simd::u2 vf2(PS2_NE const Vu0Regs &v, unsigned i, int o) { return load2(v.vf[i], o); }
+PS2_INLINE_HELPER simd::u2 dest_mask2(unsigned dest, int o) {
+    return (simd::u2)((simd::u2{dest, dest} & simd::u2{8u >> o, 4u >> o}) != 0u);
+}
+PS2_INLINE_HELPER void arith2d(simd::u4 &hi, const simd::u2 &h, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, int o, simd::u2 value) {
+    const simd::u2 m = dest_mask2(dest, o), hm = h & m;
+    hi |= __builtin_shufflevector(hm, simd::u2{}, 0, 1, 2, 3);
+    if (fd) {
+        const simd::u2 r = (m & value) | (~m & load2(v.vf[fd], o));
+        std::memcpy(&v.vf[fd].w[o], &r, 8);
+    }
+}
+PS2_INLINE_HELPER void arith2_accd(simd::u4 &hi, const simd::u2 &h, PS2_NE Vu0Regs &v, unsigned dest, int o, simd::u2 value) {
+    const simd::u2 m = dest_mask2(dest, o), hm = h & m;
+    hi |= __builtin_shufflevector(hm, simd::u2{}, 0, 1, 2, 3);
+    const simd::u2 r = (m & value) | (~m & load2(v.acc, o));
+    std::memcpy(&v.acc.w[o], &r, 8);
+}
+#endif
 // One copy of each instruction for the whole program: the generated units call them at about 16000 places.
 // PS2_VU_MACRO_INLINE=1 (for a PGO build): the compiler can inline them where the profile shows hot calls. On the
 // ZCU106 (fight of GoW2) this gave 1.17 ms less CPU time on the emulation thread for each frame.
@@ -453,82 +517,222 @@ PS2_INLINE_HELPER simd::u4 outer4d(simd::u4 &h, PS2_NE const Vu0Regs &v, unsigne
 }
 // The deferred forms of the operations (eerecomp --defer-high, codegen.cpp group_macro_ops). The mode is set (as _rz).
 PS2_VU_MACRO_OP void add_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::add2d(h2, vf2(v, fs, o), vf2(v, ft, o)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::add4d(h, vf4(v, fs), vf4(v, ft)));
 }
 PS2_VU_MACRO_OP void addbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::add2d(h2, vf2(v, fs, o), simd::splat2(t)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::add4d(h, vf4(v, fs), simd::splat(t)));
 }
 PS2_VU_MACRO_OP void sub_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::sub2d(h2, vf2(v, fs, o), vf2(v, ft, o)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::sub4d(h, vf4(v, fs), vf4(v, ft)));
 }
 PS2_VU_MACRO_OP void subbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::sub2d(h2, vf2(v, fs, o), simd::splat2(t)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::sub4d(h, vf4(v, fs), simd::splat(t)));
 }
 PS2_VU_MACRO_OP void mul_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::mul2d(h2, vf2(v, fs, o), vf2(v, ft, o)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::mul4d(h, vf4(v, fs), vf4(v, ft)));
 }
 PS2_VU_MACRO_OP void mulbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::mul2d(h2, vf2(v, fs, o), simd::splat2(t)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::mul4d(h, vf4(v, fs), simd::splat(t)));
 }
 PS2_VU_MACRO_OP void madd_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::add2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), vf2(v, ft, o))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
 }
 PS2_VU_MACRO_OP void maddbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::add2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), simd::splat2(t))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
 }
 PS2_VU_MACRO_OP void msub_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::sub2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), vf2(v, ft, o))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
 }
 PS2_VU_MACRO_OP void msubbc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fd, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2d(hi, h2, v, dest, fd, o, simd::sub2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), simd::splat2(t))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4d(hi, h, v, dest, fd, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
 }
 PS2_VU_MACRO_OP void adda_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::add2d(h2, vf2(v, fs, o), vf2(v, ft, o)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::add4d(h, vf4(v, fs), vf4(v, ft)));
 }
 PS2_VU_MACRO_OP void addabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::add2d(h2, vf2(v, fs, o), simd::splat2(t)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::add4d(h, vf4(v, fs), simd::splat(t)));
 }
 PS2_VU_MACRO_OP void suba_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::sub2d(h2, vf2(v, fs, o), vf2(v, ft, o)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::sub4d(h, vf4(v, fs), vf4(v, ft)));
 }
 PS2_VU_MACRO_OP void subabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::sub2d(h2, vf2(v, fs, o), simd::splat2(t)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::sub4d(h, vf4(v, fs), simd::splat(t)));
 }
 PS2_VU_MACRO_OP void mula_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::mul2d(h2, vf2(v, fs, o), vf2(v, ft, o)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::mul4d(h, vf4(v, fs), vf4(v, ft)));
 }
 PS2_VU_MACRO_OP void mulabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::mul2d(h2, vf2(v, fs, o), simd::splat2(t)));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::mul4d(h, vf4(v, fs), simd::splat(t)));
 }
 PS2_VU_MACRO_OP void madda_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::add2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), vf2(v, ft, o))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
 }
 PS2_VU_MACRO_OP void maddabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::add2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), simd::splat2(t))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::add4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
 }
 PS2_VU_MACRO_OP void msuba_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, unsigned ft) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::sub2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), vf2(v, ft, o))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), vf4(v, ft))));
 }
 PS2_VU_MACRO_OP void msubabc_rzd(simd::u4 &hi, PS2_NE Vu0Regs &v, unsigned dest, unsigned fs, std::uint32_t t) {
+#if defined(__aarch64__)
+    if (const int o = PS2_VU_HALF(dest); o >= 0) {
+        simd::u2 h2{};
+        arith2_accd(hi, h2, v, dest, o, simd::sub2d(h2, load2(v.acc, o), simd::mul2d(h2, vf2(v, fs, o), simd::splat2(t))));
+        return;
+    }
+#endif
     simd::u4 h{};
     arith4_accd(hi, h, v, dest, simd::sub4d(h, simd::load(v.acc), simd::mul4d(h, vf4(v, fs), simd::splat(t))));
 }

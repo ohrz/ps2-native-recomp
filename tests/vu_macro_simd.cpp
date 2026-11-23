@@ -15,6 +15,7 @@
 //               reference of arith() on random registers, with the MAC and status flags.
 //               Then groups of instructions with the forms without the FPCR switch (_rz),
 //               and deferred segments (_rzd forms, vu::redo, eerecomp --defer-high).
+//               Also deferred segments with dest as a constant (the two-lane forms of AArch64).
 //               Also the vector MAC flags (mac_value) against mac_value_generic.
 //               Output: one line for each part, PASS or FAIL, exit code 1 on a FAIL.
 //               Build and run: ninja ps2vumacrotest && build/<dir>/ps2vumacrotest
@@ -27,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -287,10 +289,54 @@ void one_d(vu::Hi &hi, Vu0Regs &v, int op, unsigned dest, unsigned fd, unsigned 
 #undef PS2_T_OP
 }
 
+// The same with dest as a constant and the call inlined, as in the generated units: an operation whose dest has only
+// lanes of one half takes the two-lane form (vu.hpp, PS2_VU_HALF, AArch64).
+template <unsigned D>
+void one_dc(vu::Hi &hi, Vu0Regs &v, int op, unsigned fd, unsigned fs, unsigned ft, std::uint32_t t) {
+#if defined(__clang__)
+#define PS2_T_OP(name, ...) [[clang::always_inline]] vu::name##_rzd(hi, v, __VA_ARGS__);
+#else
+#define PS2_T_OP(name, ...) vu::name##_rzd(hi, v, __VA_ARGS__);
+#endif
+    switch (op) {
+    case 0: PS2_T_OP(add, D, fd, fs, ft) break;
+    case 1: PS2_T_OP(addbc, D, fd, fs, t) break;
+    case 2: PS2_T_OP(sub, D, fd, fs, ft) break;
+    case 3: PS2_T_OP(subbc, D, fd, fs, t) break;
+    case 4: PS2_T_OP(mul, D, fd, fs, ft) break;
+    case 5: PS2_T_OP(mulbc, D, fd, fs, t) break;
+    case 6: PS2_T_OP(madd, D, fd, fs, ft) break;
+    case 7: PS2_T_OP(maddbc, D, fd, fs, t) break;
+    case 8: PS2_T_OP(msub, D, fd, fs, ft) break;
+    case 9: PS2_T_OP(msubbc, D, fd, fs, t) break;
+    case 10: PS2_T_OP(adda, D, fs, ft) break;
+    case 11: PS2_T_OP(addabc, D, fs, t) break;
+    case 12: PS2_T_OP(suba, D, fs, ft) break;
+    case 13: PS2_T_OP(subabc, D, fs, t) break;
+    case 14: PS2_T_OP(mula, D, fs, ft) break;
+    case 15: PS2_T_OP(mulabc, D, fs, t) break;
+    case 16: PS2_T_OP(madda, D, fs, ft) break;
+    case 17: PS2_T_OP(maddabc, D, fs, t) break;
+    case 18: PS2_T_OP(msuba, D, fs, ft) break;
+    case 19: PS2_T_OP(msubabc, D, fs, t) break;
+    case 20: PS2_T_OP(opmula, fs, ft) break;
+    default: PS2_T_OP(opmsub, fd, fs, ft) break;
+    }
+#undef PS2_T_OP
+}
+template <unsigned... D>
+void one_dk(std::integer_sequence<unsigned, D...>, vu::Hi &hi, Vu0Regs &v, int op, unsigned dest, unsigned fd, unsigned fs, unsigned ft, std::uint32_t t) {
+    using Fn = void (*)(vu::Hi &, Vu0Regs &, int, unsigned, unsigned, unsigned, std::uint32_t);
+    static constexpr Fn table[] = {one_dc<D>...};
+    table[dest & 15u](hi, v, op, fd, fs, ft, t);
+}
+
 // Deferred segments of the generated code (codegen.cpp group_macro_ops with --defer-high): the _rzd forms, then vu::redo.
 // If redo is true, the registers go back to the copy and the segment runs again with the _rz forms. The result must be
 // the same as with the normal forms, with the flags on and off. Half of the registers are special values, thus many
 // segments have a high result. The count of the segments that ran again is in the line.
+// K true: dest as a constant (one_dk).
+template <bool K>
 void deferred(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
     std::uint64_t checked = 0, bad = 0, again = 0;
     const bool flags = vu::g_macro_flags;
@@ -313,7 +359,8 @@ void deferred(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
         vu::Hi hi{};
         for (unsigned k = 0; k < len; ++k) {
             const Step &x = steps[k];
-            one_d(hi, w, x.op, x.dest, x.fd, x.fs, x.ft, w.vf[x.ft].w[x.lane]);
+            if constexpr (K) one_dk(std::make_integer_sequence<unsigned, 16>{}, hi, w, x.op, x.dest, x.fd, x.fs, x.ft, w.vf[x.ft].w[x.lane]);
+            else one_d(hi, w, x.op, x.dest, x.fd, x.fs, x.ft, w.vf[x.ft].w[x.lane]);
         }
         if (vu::redo(hi)) {
             if (!vu::g_macro_flags) ++again;
@@ -329,7 +376,7 @@ void deferred(std::uint64_t count, const std::vector<std::uint32_t> &sp) {
     }
     vu::g_macro_flags = flags;
     std::printf("  %llu of %llu segments without flags ran again\n", static_cast<unsigned long long>(again), static_cast<unsigned long long>(checked / 2));
-    report("deferred segments (_rzd forms and redo)", checked, bad);
+    report(K ? "deferred segments with dest as a constant (two-lane forms)" : "deferred segments (_rzd forms and redo)", checked, bad);
 }
 #endif
 
@@ -433,7 +480,8 @@ int main(int argc, char **argv) {
     }
     instructions(randoms / 8, sp);
     groups(randoms / 32, sp);
-    deferred(randoms / 32, sp);
+    deferred<false>(randoms / 32, sp);
+    deferred<true>(randoms / 32, sp);
 #else
     std::printf("NOT RUN four-lane arithmetic: this build has no PS2_VU_MACRO_SIMD (AVX2 or AArch64)\n");
 #endif
