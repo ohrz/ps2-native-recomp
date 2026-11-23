@@ -121,6 +121,13 @@ void deliver_ring(int ch, std::uint32_t address, std::uint32_t qwc) {
 
 bool vif_stalled(int ch) { return (ch == 0 || ch == 1) && vif::stalled(ch); }
 
+// The tag quadword at `tag_at` and `qwc` quadwords after it are one block in the host memory, as deliver() needs it without a copy.
+bool follows_tag(std::uint32_t tag_at, std::uint32_t qwc) {
+    const std::size_t bytes = (std::size_t{qwc} + 1) * 16;
+    const std::size_t room = (tag_at & 0x80000000u) ? kScratchpadSize - (tag_at & (kScratchpadSize - 1)) : kRamSize - (tag_at & (kRamSize - 16));
+    return bytes <= room && ((tag_at & 0x80000000u) != 0 || (tag_at & 0x7FFF0000u) != 0x11000000u);
+}
+
 void pause(int ch, bool end) {
     g_ch[ch].paused = true;
     g_ch[ch].pause_end = end;
@@ -292,14 +299,12 @@ void run_chain(int ch) {
         const bool irq = (tag >> 31) & 1u;
         const std::uint32_t addr = static_cast<std::uint32_t>(tag >> 32) & 0x7FFFFFF0u;
         const std::uint32_t addr_full = addr | (static_cast<std::uint32_t>(tag >> 63) << 31);
-        if (tte && (ch == 0 || ch == 1)) {
-            // The upper 64 bits of the tag go to the unit as two words, nothing else. (Padding them to a quadword with two zero words
-            // looked harmless, since a zero word is a NOP, but a command still waiting for its data takes those words as data:
-            // Tekken 5 sends an UNPACK across a tag, and the two extra words pushed its last two data words out as commands.)
-            std::uint32_t q[2];
-            std::memcpy(q, tagp + 8, 8);
-            vif::transfer_words(ch, q, 2);
-        } else if (tte && ch == 9) {
+        // The upper 64 bits of the tag go to the unit as two words, nothing else. (Padding them to a quadword with two zero words
+        // looked harmless, since a zero word is a NOP, but a command still waiting for its data takes those words as data:
+        // Tekken 5 sends an UNPACK across a tag, and the two extra words pushed its last two data words out as commands.)
+        // The words go to the unit below, together with the data when the data comes directly after the tag (one call).
+        const bool tag_words = tte && (ch == 0 || ch == 1);
+        if (tte && ch == 9) {
             // toSPR with the tag transfer enabled copies the whole 16-byte tag into the scratchpad ahead of its data (the game
             // reads its list at SADR+16). The tag goes to the SPR address the transfer is at, which then moves on by one quadword.
             std::memcpy(g_spr + (c.sadr & (kScratchpadSize - 1)), tagp, 16);
@@ -351,12 +356,23 @@ void run_chain(int ch) {
                 std::memcpy(w, f, 16);
                 std::fprintf(stderr, "[dma1-data] %08X: %08X %08X %08X %08X | %g %g %g %g\n", data + i * 16, w[0], w[1], w[2], w[3], f[0], f[1], f[2], f[3]);
             }
-        if (mfifo && (id == 1 || id == 7)) {
-            deliver_ring(ch, data, qwc);
-            c.madr = ring(data + qwc * 16);
-        } else {
-            deliver(ch, data, qwc);
+        if (tag_words && !mfifo && qwc && data == tag_at + 16 && follows_tag(tag_at, qwc)) {
+            // The DMA gives the same words to the unit in the same order: first the two tag words, then the data.
+            vif::transfer_words(ch, reinterpret_cast<const std::uint32_t *>(tagp + 8), 2 + qwc * 4);
             c.madr = data + qwc * 16;
+        } else {
+            if (tag_words) {
+                std::uint32_t q[2];
+                std::memcpy(q, tagp + 8, 8);
+                vif::transfer_words(ch, q, 2);
+            }
+            if (mfifo && (id == 1 || id == 7)) {
+                deliver_ring(ch, data, qwc);
+                c.madr = ring(data + qwc * 16);
+            } else {
+                deliver(ch, data, qwc);
+                c.madr = data + qwc * 16;
+            }
         }
         if (vif_stalled(ch)) {
             pause(ch, end || (tie && irq));
