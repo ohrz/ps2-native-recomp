@@ -669,14 +669,10 @@ std::size_t finish_dry(Unit &u, const std::uint32_t *words, std::uint32_t count,
     return need;
 }
 
-// `base` is the stream position of words[0], for the history.
-std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
-    const bool vu_thread = on_vu_thread();
-    const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
-    const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
+// `base` is the stream position of words[0], for the history. `h` is the history of the unit copy in `c`.
+std::size_t run_ctx(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base, const Ctx &c, History &h) {
     if (c.dry) return run_dry(words, count, base, c);
     Unit &u = c.u;
-    History &h = g_hist[side ? 2 : unit];
     std::size_t pos = 0;
     while (pos < count && !u.stalled) {
         const std::uint32_t cmd = words[pos];
@@ -691,6 +687,13 @@ std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::ui
         pos = start + need;
     }
     return pos;
+}
+
+std::size_t run(int unit, const std::uint32_t *words, std::size_t count, std::uint64_t base) {
+    const bool vu_thread = on_vu_thread();
+    const bool side = unit == 1 && vu_thread;  // the vector thread's own copy of VIF1
+    const Ctx c{side ? g_vu_side : g_units[unit], vu_thread, unit == 1 && gs::queue::vu_active() && !vu_thread};
+    return run_ctx(unit, words, count, base, c, g_hist[side ? 2 : unit]);
 }
 
 void process(int unit) {
@@ -764,21 +767,27 @@ void stats() {
 
 // `count` words, not quadwords: the 64 bits of a DMA tag that a chain with the tag transfer enabled sends ahead of its data are two
 // words, and a command waiting for data (an UNPACK that spans several tags) takes exactly those two.
+// The values of shadow(), state() and hist_index() are found once for each call: each one reads the thread role.
 void transfer_words(int unit, const std::uint32_t *words, std::uint32_t count) {
-    if (shadow(unit)) {  // dmac publishes at the end of the DMA
+    const bool vu_thread = on_vu_thread();
+    const bool side = unit == 1 && vu_thread;
+    const bool dry = unit == 1 && !vu_thread && gs::queue::vu_active();  // shadow(unit)
+    if (dry) {  // dmac publishes at the end of the DMA
         const auto *p = reinterpret_cast<const std::uint8_t *>(words);
         const bool stable = g_dma_stable && p >= PS2_RAM && p + std::size_t{count} * 4u <= PS2_RAM + kRamSize;
         gs::queue::vu().post_batch(gs::queue::kVif1, words, count, stable);
     }
-    Unit &u = state(unit);
-    g_hist[hist_index(unit)].received += count;
+    Unit &u = side ? g_vu_side : g_units[unit];
+    History &hist = g_hist[side ? 2 : unit];
+    hist.received += count;
     std::size_t first = 0;
-    if (!u.pending.empty() && !u.stalled && shadow(unit)) {
-        const std::size_t used = finish_dry(u, words, count, g_hist[1].received - count - u.pending.size());
+    if (dry && !u.pending.empty() && !u.stalled) {
+        const std::size_t used = finish_dry(u, words, count, hist.received - count - u.pending.size());
         if (used <= count) first = used;
     }
     if (u.pending.empty() && !u.stalled) {
-        const std::size_t pos = first + run(unit, words + first, count - first, g_hist[hist_index(unit)].received - count + first);
+        const Ctx c{u, vu_thread, dry};
+        const std::size_t pos = first + run_ctx(unit, words + first, count - first, hist.received - count + first, c, hist);
         if (pos < count) u.pending.assign(words + pos, words + count);
         return;
     }
