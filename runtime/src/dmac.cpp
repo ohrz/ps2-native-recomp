@@ -87,6 +87,16 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
     if (!qwc) return;
     static std::vector<std::uint8_t> buffer;
     const std::size_t bytes = static_cast<std::size_t>(qwc) * 16;
+    if (ch == 9) {
+        // toSPR from one block of main memory (below 32 MB, thus not the VU window and not a mirror) to one block of the scratchpad
+        // (no wrap): one copy. Else quadword by quadword below. The MPEG library of GoW2 copies each macroblock this way.
+        const std::uint32_t sadr = g_ch[9].sadr & (kScratchpadSize - 1);
+        if (static_cast<std::uint64_t>(address) + bytes <= kRamSize && sadr + bytes <= kScratchpadSize) {
+            std::memcpy(g_spr + sadr, g_ram + (address & (kRamSize - 16)), bytes);
+            g_ch[9].sadr = static_cast<std::uint32_t>((sadr + bytes) & (kScratchpadSize - 1));
+            return;
+        }
+    }
     const std::size_t room = (address & 0x80000000u) ? kScratchpadSize - (address & (kScratchpadSize - 1)) : kRamSize - (address & (kRamSize - 16));
     const std::uint8_t *data = source(address);
     if (bytes > room || ch == 9 || ((address & 0x80000000u) == 0 && (address & 0x7FFF0000u) == 0x11000000u)) {  // a VU memory is small: copy by quadword
@@ -150,6 +160,14 @@ void finish(int ch) {
 
 void spr_to_ram(Channel &c, std::uint32_t qwc) {
     const bool wrap = mfifo_vif1();
+    const std::size_t bytes = static_cast<std::size_t>(qwc) * 16;
+    const std::uint32_t sadr = c.sadr & (kScratchpadSize - 1);
+    if (!wrap && !g_watch_on && static_cast<std::uint64_t>(c.madr) + bytes <= kRamSize && sadr + bytes <= kScratchpadSize) {
+        // One block of the scratchpad to one block of main memory (below 32 MB): one copy, the same bytes as the loop below
+        std::memcpy(g_ram + (c.madr & (kRamSize - 16)), g_spr + sadr, bytes);
+        c.sadr = static_cast<std::uint32_t>((sadr + bytes) & (kScratchpadSize - 1));
+        return;
+    }
     for (std::uint32_t i = 0; i < qwc; ++i) {
         const std::uint32_t at = wrap ? ring(c.madr + i * 16) : c.madr + i * 16;
         std::memcpy(target(at), g_spr + ((c.sadr + i * 16) & (kScratchpadSize - 1)), 16);
