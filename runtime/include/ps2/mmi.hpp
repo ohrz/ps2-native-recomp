@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace ps2::mmi {
@@ -70,6 +71,40 @@ PS2_LANES(pand, d, 2, s.d[i] & t.d[i])
 PS2_LANES(por, d, 2, s.d[i] | t.d[i])
 PS2_LANES(pxor, d, 2, s.d[i] ^ t.d[i])
 PS2_LANES(pnor, d, 2, ~(s.d[i] | t.d[i]))
+PS2_LANES(pcpyld, d, 2, i ? s.d[0] : t.d[0])
+PS2_LANES(pcpyud, d, 2, i ? t.d[1] : s.d[1])
+
+// The interleave and pack operations. The plain lane loops become a byte loop (PPACB, PPACH, PINTEH) or an interleaved store (ST2
+// for PEXTLB) on AArch64: the next load of the full register then waits for the store. A shuffle of two vectors gives one ZIP, UZP
+// or TRN instruction in a register, with the same lanes as the plain loops (test ps2mmitest). The shuffle is plain clang C++ and
+// needs no arm_neon.h.
+#if defined(__aarch64__) && defined(__clang__)
+using V16b = std::uint8_t __attribute__((vector_size(16)));
+using V8h = std::uint16_t __attribute__((vector_size(16)));
+using V4w = std::uint32_t __attribute__((vector_size(16)));
+#define PS2_SHUF(name, V, ...) \
+    inline void name(PS2_NE Reg128 &d, PS2_NE const Reg128 &s, PS2_NE const Reg128 &t) { \
+        V vs, vt; \
+        std::memcpy(&vs, &s, 16); \
+        std::memcpy(&vt, &t, 16); \
+        V r = __builtin_shufflevector(vt, vs, __VA_ARGS__); \
+        __asm__("" : "+w"(r)); /* keeps the ZIP in a register: else LLVM makes ZIP1 and the store one ST2 */ \
+        std::memcpy(&d, &r, 16); \
+    }
+// Lanes 0 to n-1 are t, lanes n to 2n-1 are s
+PS2_SHUF(pextlw, V4w, 0, 4, 1, 5)
+PS2_SHUF(pextuw, V4w, 2, 6, 3, 7)
+PS2_SHUF(pextlh, V8h, 0, 8, 1, 9, 2, 10, 3, 11)
+PS2_SHUF(pextuh, V8h, 4, 12, 5, 13, 6, 14, 7, 15)
+PS2_SHUF(pextlb, V16b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)
+PS2_SHUF(pextub, V16b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)
+PS2_SHUF(ppacw, V4w, 0, 2, 4, 6)
+PS2_SHUF(ppach, V8h, 0, 2, 4, 6, 8, 10, 12, 14)
+PS2_SHUF(ppacb, V16b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30)
+PS2_SHUF(pinth, V8h, 0, 12, 1, 13, 2, 14, 3, 15)
+PS2_SHUF(pinteh, V8h, 0, 8, 2, 10, 4, 12, 6, 14)
+#undef PS2_SHUF
+#else
 PS2_LANES(pextlw, w, 4, (i & 1) ? s.w[i >> 1] : t.w[i >> 1])
 PS2_LANES(pextuw, w, 4, (i & 1) ? s.w[2 + (i >> 1)] : t.w[2 + (i >> 1)])
 PS2_LANES(pextlh, h, 8, (i & 1) ? s.h[i >> 1] : t.h[i >> 1])
@@ -81,8 +116,7 @@ PS2_LANES(ppach, h, 8, i < 4 ? t.h[i * 2] : s.h[(i - 4) * 2])
 PS2_LANES(ppacb, b, 16, i < 8 ? t.b[i * 2] : s.b[(i - 8) * 2])
 PS2_LANES(pinth, h, 8, (i & 1) ? s.h[4 + (i >> 1)] : t.h[i >> 1])
 PS2_LANES(pinteh, h, 8, (i & 1) ? s.h[i & ~1] : t.h[i & ~1])
-PS2_LANES(pcpyld, d, 2, i ? s.d[0] : t.d[0])
-PS2_LANES(pcpyud, d, 2, i ? t.d[1] : s.d[1])
+#endif
 
 #undef PS2_LANES
 

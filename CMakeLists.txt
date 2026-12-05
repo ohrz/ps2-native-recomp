@@ -252,6 +252,9 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2viftest PRIVATE synchronization)
     endif()
+    # the interleave and pack operations of the MMI (NEON on AArch64) against the lane formulas, no game needed: ninja ps2mmitest
+    add_executable(ps2mmitest EXCLUDE_FROM_ALL tests/mmi_neon.cpp)
+    target_include_directories(ps2mmitest PRIVATE runtime/include)
     # the SIMD colour conversion of the IPU against the plain version, no game needed: ninja ps2iputest
     add_executable(ps2iputest EXCLUDE_FROM_ALL tests/ipu_convert.cpp)
     target_include_directories(ps2iputest PRIVATE runtime/src)
