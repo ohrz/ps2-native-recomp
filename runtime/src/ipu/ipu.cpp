@@ -112,8 +112,6 @@ enum Command { kBclr, kIdec, kBdec, kVdec, kFdec, kSetiq, kSetvq, kCsc, kPack, k
 
 // The input FIFO and the bits behind it. The storage always has kPad zero bytes behind the last byte of the input, thus a read of
 // eight bytes at a position inside the input needs no check: the bytes behind the end read as zero, the same as before.
-// The methods are always inline: else the instrumented build (IR profile) inlines them before the instrumentation and the
-// optimized build does not, and the profile of the functions that use them does not agree (hash mismatch).
 class Input {
 public:
     static constexpr std::size_t kPad = 8;
