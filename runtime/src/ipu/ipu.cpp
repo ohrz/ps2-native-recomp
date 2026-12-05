@@ -17,6 +17,8 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace ps2::ipu {
@@ -167,9 +169,8 @@ __attribute__((always_inline)) inline std::uint32_t bits_at(std::size_t bit, uns
     std::uint64_t v = 0;
     const std::size_t byte = bit >> 3;
     if (byte + 8 <= g_in.size()) {  // the usual case: eight bytes in one go (one load and a byte swap, the same value as the loop below)
-        const std::uint8_t *p = g_in.data() + byte;
-        v = (static_cast<std::uint64_t>(p[0]) << 56) | (static_cast<std::uint64_t>(p[1]) << 48) | (static_cast<std::uint64_t>(p[2]) << 40) | (static_cast<std::uint64_t>(p[3]) << 32) |
-            (static_cast<std::uint64_t>(p[4]) << 24) | (static_cast<std::uint64_t>(p[5]) << 16) | (static_cast<std::uint64_t>(p[6]) << 8) | static_cast<std::uint64_t>(p[7]);
+        std::memcpy(&v, g_in.data() + byte, 8);  // one load and a byte swap also in a build that optimizes the code for size (cold code)
+        v = __builtin_bswap64(v);
     } else {
         for (std::size_t i = 0; i < 8; ++i) v = (v << 8) | (byte + i < g_in.size() ? g_in[byte + i] : 0u);
     }
@@ -535,12 +536,66 @@ void convert_block_avx2(const std::uint8_t *raw, std::uint8_t *dst) {
 }
 #endif
 
+#if defined(__aarch64__) && !defined(__AVX2__)
+// The same conversion with NEON, four pixels in each vector (integer arithmetic only, the same values as the plain version: see
+// convert_check). One row of 16 pixels is four vectors. The chroma of a row is doubled with a zip, thus two pixels share it.
+template <bool Rgb16>
+void convert_block_neon(const std::uint8_t *raw, std::uint8_t *dst) {
+    const int32x4_t th0 = vdupq_n_s32(g_th0), th1 = vdupq_n_s32(g_th1);
+    const int32x4_t zero = vdupq_n_s32(0), c255 = vdupq_n_s32(255), c64 = vdupq_n_s32(64), c16 = vdupq_n_s32(16);
+    const uint32x4_t a_full = vdupq_n_u32(0x80), a_half = vdupq_n_u32(0x40);
+    for (int y = 0; y < 16; ++y) {
+        const uint8x16_t y8 = vld1q_u8(raw + y * 16);
+        const uint8x8_t cb_half = vld1_u8(raw + 256 + (y / 2) * 8), cr_half = vld1_u8(raw + 320 + (y / 2) * 8);
+        const uint8x16_t cb16 = vcombine_u8(vzip1_u8(cb_half, cb_half), vzip2_u8(cb_half, cb_half));
+        const uint8x16_t cr16 = vcombine_u8(vzip1_u8(cr_half, cr_half), vzip2_u8(cr_half, cr_half));
+        const int16x8_t yw[2] = {vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)))};
+        const int16x8_t cbw[2] = {vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(cb16))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(cb16)))};
+        const int16x8_t crw[2] = {vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(cr16))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(cr16)))};
+        uint32x4_t out[4];
+        for (int q = 0; q < 4; ++q) {
+            const int16x4_t ys = (q & 1) ? vget_high_s16(yw[q / 2]) : vget_low_s16(yw[q / 2]);
+            const int16x4_t cbs = (q & 1) ? vget_high_s16(cbw[q / 2]) : vget_low_s16(cbw[q / 2]);
+            const int16x4_t crs = (q & 1) ? vget_high_s16(crw[q / 2]) : vget_low_s16(crw[q / 2]);
+            const int32x4_t cb = vsubq_s32(vmovl_s16(cbs), vdupq_n_s32(128)), cr = vsubq_s32(vmovl_s16(crs), vdupq_n_s32(128));
+            const int32x4_t add_r = vmlaq_n_s32(c64, cr, 204);
+            const int32x4_t add_g = vmlaq_n_s32(vmlaq_n_s32(c64, cb, -50), cr, -104);
+            const int32x4_t add_b = vmlaq_n_s32(c64, cb, 258);
+            const int32x4_t lum = vmulq_n_s32(vmaxq_s32(vsubq_s32(vmovl_s16(ys), c16), zero), 149);
+            const int32x4_t r = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_r), 7), zero), c255);
+            const int32x4_t g = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_g), 7), zero), c255);
+            const int32x4_t b = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_b), 7), zero), c255);
+            const uint32x4_t below0 = vandq_u32(vandq_u32(vcltq_s32(r, th0), vcltq_s32(g, th0)), vcltq_s32(b, th0));
+            const uint32x4_t below1 = vandq_u32(vandq_u32(vcltq_s32(r, th1), vcltq_s32(g, th1)), vcltq_s32(b, th1));
+            const uint32x4_t a = vbicq_u32(vbslq_u32(below1, a_half, a_full), below0);
+            const uint32x4_t ur = vreinterpretq_u32_s32(r), ug = vreinterpretq_u32_s32(g), ub = vreinterpretq_u32_s32(b);
+            if constexpr (Rgb16)
+                out[q] = vorrq_u32(vorrq_u32(vshrq_n_u32(ur, 3), vshlq_n_u32(vshrq_n_u32(ug, 3), 5)),
+                                   vorrq_u32(vshlq_n_u32(vshrq_n_u32(ub, 3), 10), vshlq_n_u32(vandq_u32(a, a_full), 8)));
+            else
+                out[q] = vorrq_u32(vorrq_u32(ur, vshlq_n_u32(ug, 8)), vorrq_u32(vshlq_n_u32(ub, 16), vshlq_n_u32(a, 24)));
+        }
+        if constexpr (Rgb16) {
+            vst1q_u16(reinterpret_cast<std::uint16_t *>(dst), vcombine_u16(vmovn_u32(out[0]), vmovn_u32(out[1])));
+            vst1q_u16(reinterpret_cast<std::uint16_t *>(dst + 16), vcombine_u16(vmovn_u32(out[2]), vmovn_u32(out[3])));
+            dst += 32;
+        } else {
+            for (int q = 0; q < 4; ++q) vst1q_u32(reinterpret_cast<std::uint32_t *>(dst + q * 16), out[q]);
+            dst += 64;
+        }
+    }
+}
+#endif
+
 void convert(const std::uint8_t *raw, bool rgb16) {
     const std::size_t at = g_out.size();
     g_out.resize(at + (rgb16 ? 512 : 1024));
 #if defined(__AVX2__)
     if (rgb16) convert_block_avx2<true>(raw, g_out.data() + at);
     else convert_block_avx2<false>(raw, g_out.data() + at);
+#elif defined(__aarch64__)
+    if (rgb16) convert_block_neon<true>(raw, g_out.data() + at);
+    else convert_block_neon<false>(raw, g_out.data() + at);
 #else
     if (rgb16) convert_block<true>(raw, g_out.data() + at);
     else convert_block<false>(raw, g_out.data() + at);
@@ -903,6 +958,34 @@ void read_fifo(std::uint8_t *qword) {
 }
 
 void dma_started(int) { step(); }
+
+// The SIMD colour conversion of this build against the plain version: random macroblocks and thresholds, RGB32 and RGB16.
+// Returns the number of blocks with a different output (0 for a build without a SIMD path). For the test ps2iputest.
+int convert_check(unsigned seed, int blocks) {
+    std::uint32_t x = seed ? seed : 1u;
+    auto next = [&x] { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+    const int keep0 = g_th0, keep1 = g_th1;
+    int bad = 0;
+    for (int n = 0; n < blocks; ++n) {
+        alignas(16) std::uint8_t raw[384];
+        for (std::uint8_t &b : raw) b = static_cast<std::uint8_t>(next());
+        if (n % 4 == 0) for (int i = 0; i < 256; ++i) raw[i] = static_cast<std::uint8_t>(next() % 40);  // dark: the alpha thresholds
+        g_th0 = static_cast<int>(next() % 300);
+        g_th1 = static_cast<int>(next() % 300);
+        for (int rgb16 = 0; rgb16 < 2; ++rgb16) {
+            alignas(16) std::uint8_t want[1024], got[1024];
+            if (rgb16) convert_block<true>(raw, want); else convert_block<false>(raw, want);
+            g_out.clear();
+            convert(raw, rgb16 != 0);
+            std::memcpy(got, g_out.data(), rgb16 ? 512 : 1024);
+            if (std::memcmp(want, got, rgb16 ? 512 : 1024) != 0) ++bad;
+        }
+    }
+    g_out.clear();
+    g_th0 = keep0;
+    g_th1 = keep1;
+    return bad;
+}
 
 void stats() {
     std::fprintf(stderr, "[ipu] commands:");

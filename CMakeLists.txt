@@ -252,6 +252,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2viftest PRIVATE synchronization)
     endif()
+    # the SIMD colour conversion of the IPU against the plain version, no game needed: ninja ps2iputest
+    add_executable(ps2iputest EXCLUDE_FROM_ALL tests/ipu_convert.cpp)
+    target_include_directories(ps2iputest PRIVATE runtime/src)
+    target_link_libraries(ps2iputest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2iputest PRIVATE synchronization)
+    endif()
     # the render of the sound chip against a copy of the render before its fast paths, on synthetic data, no game needed:
     # ninja ps2spu2test (ps2spu2test bench gives the time of one tick before and after)
     add_executable(ps2spu2test EXCLUDE_FROM_ALL tests/spu2_render.cpp)
