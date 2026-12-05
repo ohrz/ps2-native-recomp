@@ -110,7 +110,42 @@ const Tables &tables() {
 
 enum Command { kBclr, kIdec, kBdec, kVdec, kFdec, kSetiq, kSetvq, kCsc, kPack, kSetth };
 
-std::vector<std::uint8_t> g_in;
+// The input FIFO and the bits behind it. The storage always has kPad zero bytes behind the last byte of the input, thus a read of
+// eight bytes at a position inside the input needs no check: the bytes behind the end read as zero, the same as before.
+// The methods are always inline: else the instrumented build (IR profile) inlines them before the instrumentation and the
+// optimized build does not, and the profile of the functions that use them does not agree (hash mismatch).
+class Input {
+public:
+    static constexpr std::size_t kPad = 8;
+    [[gnu::always_inline]] std::size_t size() const { return n_; }
+    [[gnu::always_inline]] const std::uint8_t *data() const { return buf_.data(); }
+    [[gnu::always_inline]] std::uint8_t operator[](std::size_t i) const { return buf_[i]; }
+    [[gnu::always_inline]] void append(const std::uint8_t *p, std::size_t len) {
+        buf_.insert(buf_.begin() + static_cast<std::ptrdiff_t>(n_), p, p + len);
+        n_ += len;
+    }
+    [[gnu::always_inline]] void drop_front(std::size_t len) {
+        buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(len));
+        n_ -= len;
+    }
+    [[gnu::always_inline]] void clear() {
+        buf_.assign(kPad, 0);
+        n_ = 0;
+    }
+    void state(ps2::state::Stream &s) {
+        std::vector<std::uint8_t> bytes(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(n_));
+        s.vec(bytes);
+        if (s.loading()) {
+            clear();
+            append(bytes.data(), bytes.size());
+        }
+    }
+
+private:
+    std::vector<std::uint8_t> buf_ = std::vector<std::uint8_t>(kPad, 0);
+    std::size_t n_ = 0;
+};
+Input g_in;
 std::size_t g_bit = 0;
 std::vector<std::uint8_t> g_out;
 std::size_t g_out_pos = 0;
@@ -146,7 +181,7 @@ bool pull() {
     std::uint8_t q[16];
     if (!dmac::ipu_pull(q)) return false;
     dump_input(q, 16);
-    g_in.insert(g_in.end(), q, q + 16);
+    g_in.append(q, 16);
     return true;
 }
 
@@ -168,7 +203,7 @@ __attribute__((always_inline)) inline std::uint32_t bits_at(std::size_t bit, uns
     if (!n) return 0;
     std::uint64_t v = 0;
     const std::size_t byte = bit >> 3;
-    if (byte + 8 <= g_in.size()) {  // the usual case: eight bytes in one go (one load and a byte swap, the same value as the loop below)
+    if (byte <= g_in.size()) [[likely]] {  // eight bytes in one go: the zero bytes behind the input (Input::kPad) give the same value as the loop below
         std::memcpy(&v, g_in.data() + byte, 8);  // one load and a byte swap also in a build that optimizes the code for size (cold code)
         v = __builtin_bswap64(v);
     } else {
@@ -231,7 +266,7 @@ void commit() {
     if (!drop) return;  // nothing to drop: the rest below would do nothing (most commands use only a few bits)
     if (!g_csc_active) dump_bits_to(drop);
     g_dump_pos = g_dump_pos > drop ? g_dump_pos - drop : 0;
-    g_in.erase(g_in.begin(), g_in.begin() + static_cast<std::ptrdiff_t>(drop));
+    g_in.drop_front(drop);
     g_bit -= drop * 8;
 }
 
@@ -320,7 +355,7 @@ void idct(const int *in, std::int16_t *out) {
 inline std::uint64_t window(std::size_t bit) {
     const std::size_t byte = bit >> 3;
     std::uint64_t v;
-    if (byte + 8 <= g_in.size()) [[likely]] {
+    if (byte <= g_in.size()) [[likely]] {  // the zero bytes behind the input (Input::kPad)
         std::memcpy(&v, g_in.data() + byte, 8);
         v = __builtin_bswap64(v);
     } else {
@@ -788,7 +823,12 @@ bool run_command() {
         while (g_count) {
             std::uint8_t raw[384];
             const bool ok = atomic([&] {
-                for (std::uint8_t &v : raw) v = static_cast<std::uint8_t>(get(8));
+                if (!(g_bit & 7u) && have(384 * 8)) {  // byte aligned: the same 384 bytes as 384 times get(8)
+                    std::memcpy(raw, g_in.data() + g_bit / 8, 384);
+                    g_bit += 384 * 8;
+                } else {
+                    for (std::uint8_t &v : raw) v = static_cast<std::uint8_t>(get(8));
+                }
                 convert(raw, (cmd >> 27) & 1u);
             });
             if (!ok) {
@@ -934,7 +974,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
         if (a >= 0x10007010u && a < 0x10007020u) {
             const std::uint8_t *bytes = reinterpret_cast<const std::uint8_t *>(&v);
             dump_input(bytes, 4);
-            g_in.insert(g_in.end(), bytes, bytes + 4);
+            g_in.append(bytes, 4);
             step();
         }
         break;
@@ -943,7 +983,7 @@ void write32(std::uint32_t a, std::uint32_t v) {
 
 void write_fifo(const std::uint8_t *qword) {
     dump_input(qword, 16);
-    g_in.insert(g_in.end(), qword, qword + 16);
+    g_in.append(qword, 16);
     step();
 }
 
@@ -1002,7 +1042,7 @@ namespace ps2::ipu {
 
 void state(ps2::state::Stream &s) {
     s.tag("ipu");
-    s.vec(g_in);
+    g_in.state(s);
     s.size(g_bit);
     s.vec(g_out);
     s.size(g_out_pos);
