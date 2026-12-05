@@ -138,6 +138,8 @@ enum Command { kBclr, kIdec, kBdec, kVdec, kFdec, kSetiq, kSetvq, kCsc, kPack, k
 
 // The input FIFO and the bits behind it. The storage always has kPad zero bytes behind the last byte of the input, thus a read of
 // eight bytes at a position inside the input needs no check: the bytes behind the end read as zero, the same as before.
+// The storage is larger than the input (buf_.size() is the capacity): append copies the bytes and writes the kPad zero bytes again,
+// without a vector insert (an insert before the zero bytes moved them with memmove and then copied the data, two library calls).
 class Input {
 public:
     static constexpr std::size_t kPad = 8;
@@ -145,15 +147,17 @@ public:
     [[gnu::always_inline]] const std::uint8_t *data() const { return buf_.data(); }
     [[gnu::always_inline]] std::uint8_t operator[](std::size_t i) const { return buf_[i]; }
     [[gnu::always_inline]] void append(const std::uint8_t *p, std::size_t len) {
-        buf_.insert(buf_.begin() + static_cast<std::ptrdiff_t>(n_), p, p + len);
+        if (n_ + len + kPad > buf_.size()) [[unlikely]] buf_.resize(std::max(buf_.size() * 2, n_ + len + kPad));
+        std::memcpy(buf_.data() + n_, p, len);
         n_ += len;
+        std::memset(buf_.data() + n_, 0, kPad);
     }
     [[gnu::always_inline]] void drop_front(std::size_t len) {
-        buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(len));
+        std::memmove(buf_.data(), buf_.data() + len, n_ - len + kPad);
         n_ -= len;
     }
     [[gnu::always_inline]] void clear() {
-        buf_.assign(kPad, 0);
+        std::memset(buf_.data(), 0, kPad);
         n_ = 0;
     }
     void state(ps2::state::Stream &s) {
@@ -166,7 +170,7 @@ public:
     }
 
 private:
-    std::vector<std::uint8_t> buf_ = std::vector<std::uint8_t>(kPad, 0);
+    std::vector<std::uint8_t> buf_ = std::vector<std::uint8_t>(4096, 0);
     std::size_t n_ = 0;
 };
 Input g_in;
