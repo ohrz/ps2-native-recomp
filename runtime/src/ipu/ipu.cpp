@@ -677,50 +677,55 @@ void convert_block_avx2(const std::uint8_t *raw, std::uint8_t *dst) {
 #endif
 
 #if defined(__aarch64__) && !defined(__AVX2__)
-// The same conversion with NEON, four pixels in each vector (integer arithmetic only, the same values as the plain version: see
-// convert_check). One row of 16 pixels is four vectors. The chroma of a row is doubled with a zip, thus two pixels share it.
+// The same conversion with NEON (integer arithmetic only, the same values as the plain version: see convert_check). One row of
+// 16 pixels at a time. The chroma terms are 32-bit sums of 16-bit products (VMLAL) for the 8 chroma samples of the row, and a zip
+// doubles them for the pixels. VQSHRUN and VQMOVN do the shift and the limit to 0 to 255. Then R, G, B and A are 16 bytes each,
+// and one VST4 writes 16 RGB32 pixels. The thresholds have 9 bits: a value above 255 is true for all pixels.
 template <bool Rgb16>
 void convert_block_neon(const std::uint8_t *raw, std::uint8_t *dst) {
-    const int32x4_t th0 = vdupq_n_s32(g_th0), th1 = vdupq_n_s32(g_th1);
-    const int32x4_t zero = vdupq_n_s32(0), c255 = vdupq_n_s32(255), c64 = vdupq_n_s32(64), c16 = vdupq_n_s32(16);
-    const uint32x4_t a_full = vdupq_n_u32(0x80), a_half = vdupq_n_u32(0x40);
+    const uint8x16_t t0 = vdupq_n_u8(static_cast<std::uint8_t>(std::min<int>(g_th0, 255))), all0 = vdupq_n_u8(g_th0 > 255 ? 0xFF : 0);
+    const uint8x16_t t1 = vdupq_n_u8(static_cast<std::uint8_t>(std::min<int>(g_th1, 255))), all1 = vdupq_n_u8(g_th1 > 255 ? 0xFF : 0);
+    const int32x4_t c64 = vdupq_n_s32(64);
+    const int16x8_t c16 = vdupq_n_s16(16), c128 = vdupq_n_s16(128), zero = vdupq_n_s16(0);
     for (int y = 0; y < 16; ++y) {
         const uint8x16_t y8 = vld1q_u8(raw + y * 16);
-        const uint8x8_t cb_half = vld1_u8(raw + 256 + (y / 2) * 8), cr_half = vld1_u8(raw + 320 + (y / 2) * 8);
-        const uint8x16_t cb16 = vcombine_u8(vzip1_u8(cb_half, cb_half), vzip2_u8(cb_half, cb_half));
-        const uint8x16_t cr16 = vcombine_u8(vzip1_u8(cr_half, cr_half), vzip2_u8(cr_half, cr_half));
-        const int16x8_t yw[2] = {vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)))};
-        const int16x8_t cbw[2] = {vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(cb16))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(cb16)))};
-        const int16x8_t crw[2] = {vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(cr16))), vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(cr16)))};
-        uint32x4_t out[4];
-        for (int q = 0; q < 4; ++q) {
-            const int16x4_t ys = (q & 1) ? vget_high_s16(yw[q / 2]) : vget_low_s16(yw[q / 2]);
-            const int16x4_t cbs = (q & 1) ? vget_high_s16(cbw[q / 2]) : vget_low_s16(cbw[q / 2]);
-            const int16x4_t crs = (q & 1) ? vget_high_s16(crw[q / 2]) : vget_low_s16(crw[q / 2]);
-            const int32x4_t cb = vsubq_s32(vmovl_s16(cbs), vdupq_n_s32(128)), cr = vsubq_s32(vmovl_s16(crs), vdupq_n_s32(128));
-            const int32x4_t add_r = vmlaq_n_s32(c64, cr, 204);
-            const int32x4_t add_g = vmlaq_n_s32(vmlaq_n_s32(c64, cb, -50), cr, -104);
-            const int32x4_t add_b = vmlaq_n_s32(c64, cb, 258);
-            const int32x4_t lum = vmulq_n_s32(vmaxq_s32(vsubq_s32(vmovl_s16(ys), c16), zero), 149);
-            const int32x4_t r = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_r), 7), zero), c255);
-            const int32x4_t g = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_g), 7), zero), c255);
-            const int32x4_t b = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(lum, add_b), 7), zero), c255);
-            const uint32x4_t below0 = vandq_u32(vandq_u32(vcltq_s32(r, th0), vcltq_s32(g, th0)), vcltq_s32(b, th0));
-            const uint32x4_t below1 = vandq_u32(vandq_u32(vcltq_s32(r, th1), vcltq_s32(g, th1)), vcltq_s32(b, th1));
-            const uint32x4_t a = vbicq_u32(vbslq_u32(below1, a_half, a_full), below0);
-            const uint32x4_t ur = vreinterpretq_u32_s32(r), ug = vreinterpretq_u32_s32(g), ub = vreinterpretq_u32_s32(b);
-            if constexpr (Rgb16)
-                out[q] = vorrq_u32(vorrq_u32(vshrq_n_u32(ur, 3), vshlq_n_u32(vshrq_n_u32(ug, 3), 5)),
-                                   vorrq_u32(vshlq_n_u32(vshrq_n_u32(ub, 3), 10), vshlq_n_u32(vandq_u32(a, a_full), 8)));
-            else
-                out[q] = vorrq_u32(vorrq_u32(ur, vshlq_n_u32(ug, 8)), vorrq_u32(vshlq_n_u32(ub, 16), vshlq_n_u32(a, 24)));
+        const int16x8_t cb = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(raw + 256 + (y / 2) * 8))), c128);
+        const int16x8_t cr = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(raw + 320 + (y / 2) * 8))), c128);
+        int32x4_t add[3][4];  // R, G, B; pixels 0 to 3, 4 to 7, 8 to 11, 12 to 15
+        for (int h = 0; h < 2; ++h) {
+            const int16x4_t cbh = h ? vget_high_s16(cb) : vget_low_s16(cb), crh = h ? vget_high_s16(cr) : vget_low_s16(cr);
+            const int32x4_t r = vmlal_n_s16(c64, crh, 204);
+            const int32x4_t g = vmlal_n_s16(vmlal_n_s16(c64, cbh, -50), crh, -104);
+            const int32x4_t b = vmlal_n_s16(c64, cbh, 258);
+            add[0][h * 2] = vzip1q_s32(r, r), add[0][h * 2 + 1] = vzip2q_s32(r, r);
+            add[1][h * 2] = vzip1q_s32(g, g), add[1][h * 2 + 1] = vzip2q_s32(g, g);
+            add[2][h * 2] = vzip1q_s32(b, b), add[2][h * 2 + 1] = vzip2q_s32(b, b);
         }
+        const int16x8_t yw[2] = {vmaxq_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8))), c16), zero),
+                                 vmaxq_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8))), c16), zero)};
+        int32x4_t lum[4];
+        for (int q = 0; q < 4; ++q) lum[q] = vmull_n_s16((q & 1) ? vget_high_s16(yw[q / 2]) : vget_low_s16(yw[q / 2]), 149);
+        uint8x16_t rgb[3];
+        for (int c = 0; c < 3; ++c) {
+            uint16x8_t w[2];
+            for (int h = 0; h < 2; ++h)
+                w[h] = vcombine_u16(vqshrun_n_s32(vaddq_s32(lum[h * 2], add[c][h * 2]), 7), vqshrun_n_s32(vaddq_s32(lum[h * 2 + 1], add[c][h * 2 + 1]), 7));
+            rgb[c] = vcombine_u8(vqmovn_u16(w[0]), vqmovn_u16(w[1]));
+        }
+        const uint8x16_t m = vmaxq_u8(vmaxq_u8(rgb[0], rgb[1]), rgb[2]);
+        const uint8x16_t below0 = vorrq_u8(vcltq_u8(m, t0), all0), below1 = vorrq_u8(vcltq_u8(m, t1), all1);
+        const uint8x16_t alpha = vbicq_u8(vbslq_u8(below1, vdupq_n_u8(0x40), vdupq_n_u8(0x80)), below0);
         if constexpr (Rgb16) {
-            vst1q_u16(reinterpret_cast<std::uint16_t *>(dst), vcombine_u16(vmovn_u32(out[0]), vmovn_u32(out[1])));
-            vst1q_u16(reinterpret_cast<std::uint16_t *>(dst + 16), vcombine_u16(vmovn_u32(out[2]), vmovn_u32(out[3])));
+            for (int h = 0; h < 2; ++h) {
+                const uint8x8_t r = h ? vget_high_u8(rgb[0]) : vget_low_u8(rgb[0]), g = h ? vget_high_u8(rgb[1]) : vget_low_u8(rgb[1]);
+                const uint8x8_t b = h ? vget_high_u8(rgb[2]) : vget_low_u8(rgb[2]), a = h ? vget_high_u8(alpha) : vget_low_u8(alpha);
+                const uint16x8_t p = vorrq_u16(vorrq_u16(vmovl_u8(vshr_n_u8(r, 3)), vshll_n_u8(vshr_n_u8(g, 3), 5)),
+                                               vorrq_u16(vshlq_n_u16(vmovl_u8(vshr_n_u8(b, 3)), 10), vshll_n_u8(vand_u8(a, vdup_n_u8(0x80)), 8)));
+                vst1q_u16(reinterpret_cast<std::uint16_t *>(dst + h * 16), p);
+            }
             dst += 32;
         } else {
-            for (int q = 0; q < 4; ++q) vst1q_u32(reinterpret_cast<std::uint32_t *>(dst + q * 16), out[q]);
+            vst4q_u8(dst, (uint8x16x4_t{{rgb[0], rgb[1], rgb[2], alpha}}));
             dst += 64;
         }
     }
