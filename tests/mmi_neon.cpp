@@ -1,5 +1,5 @@
-// The interleave and pack operations of mmi.hpp (NEON on AArch64, lane loops elsewhere) against the lane formulas of the
-// EE manual, on random registers, also with the destination equal to a source. No game needed: ninja ps2mmitest.
+// The interleave and pack operations, the shifts by an immediate and QFSRV of mmi.hpp against the lane formulas of the EE
+// manual, on random registers, also with the destination equal to a source. No game needed: ninja ps2mmitest.
 #include <cstdio>
 #include <cstring>
 
@@ -64,6 +64,38 @@ int main() {
             if (std::memcmp(&got, &want, 16) || std::memcmp(&d1, &want, 16) || std::memcmp(&d2, &want, 16)) {
                 if (bad++ < 5) std::printf("FAIL %s\n", c.name);
             }
+        }
+    }
+    // The shifts by an immediate (also in place) and QFSRV for each shift amount, against the formulas of the EE manual
+    for (int n = 0; n < 20000; ++n) {
+        Reg128 s, t;
+        for (int i = 0; i < 16; ++i) s.b[i] = next(), t.b[i] = next();
+        const unsigned sa = next() & 31u;
+        Reg128 want, got, in_place;
+        auto check = [&](const char *name) {
+            checks += 2;
+            if (std::memcmp(&got, &want, 16) || std::memcmp(&in_place, &want, 16))
+                if (bad++ < 5) std::printf("FAIL %s sa %u\n", name, sa);
+        };
+#define SHIFT(name, field, count, expr) \
+        for (int i = 0; i < count; ++i) want.field[i] = (expr); \
+        m::name(got, t, sa); \
+        in_place = t; \
+        m::name(in_place, in_place, sa); \
+        check(#name);
+        SHIFT(psllh, h, 8, static_cast<std::uint16_t>(t.h[i] << (sa & 15)))
+        SHIFT(psrlh, h, 8, static_cast<std::uint16_t>(t.h[i] >> (sa & 15)))
+        SHIFT(psrah, sh, 8, static_cast<std::int16_t>(t.sh[i] >> (sa & 15)))
+        SHIFT(psllw, w, 4, t.w[i] << (sa & 31))
+        SHIFT(psrlw, w, 4, t.w[i] >> (sa & 31))
+        SHIFT(psraw, sw, 4, t.sw[i] >> (sa & 31))
+#undef SHIFT
+        for (unsigned q = 0; q < 16; ++q) {
+            for (int i = 0; i < 16; ++i) want.b[i] = i + q < 16 ? t.b[i + q] : s.b[i + q - 16];  // the 32 bytes s:t shifted right by q bytes
+            m::qfsrv(got, s, t, q + (n & 1 ? 16u : 0u));  // only the low 4 bits of SA count
+            in_place = s;
+            m::qfsrv(in_place, in_place, t, q);
+            check("qfsrv");
         }
     }
     std::printf("%s ps2mmitest: %d of %d checks differ\n", bad ? "FAIL" : "PASS", bad, checks);
