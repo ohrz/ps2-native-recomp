@@ -1,5 +1,16 @@
 # ps2-native-recomp
 
+> **This is a fork.** The original project is [exoteric33/ps2-native-recomp](https://github.com/exoteric33/ps2-native-recomp)
+> by exoteric33 and contributors, built on [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp) by Samir Nuri.
+> All credit for the recompiler and the runtime goes to them. The text below is the README of the original project,
+> written in the first person by its author.
+>
+> The branch `fpga-ps2` of this fork adds the changes for [fpga-ps2](https://github.com/ohrz/fpga-ps2): an aarch64
+> build for the AMD ZCU106 (Cortex-A53), a GS backend and a VU1 path for the FPGA, an ALSA sound output, an evdev pad
+> and speed work for the Cortex-A53. The tests of this branch use God of War II on the ZCU106.
+> **Please report problems of this branch to [ohrz/fpga-ps2](https://github.com/ohrz/fpga-ps2/issues), not to the
+> original project.** The license stays MIT ([LICENSE](LICENSE)).
+
 Turns a PS2 game disc you own into a native Windows or Linux program by static recompilation: the code of the PS2's
 main processor is translated to C++ and compiled, and the rest of the console is emulated. 38 games work as far as they
 have been tested, 25 of them out of the box, with zero game-specific code. God of War II has been played from start to
