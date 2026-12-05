@@ -18,5 +18,7 @@ void read_fifo(std::uint8_t *qword);
 void dma_started(int channel);
 void stats();
 int convert_check(unsigned seed, int blocks);
+int idct_check(unsigned seed, int blocks);
+int dct_table_check();
 
 }

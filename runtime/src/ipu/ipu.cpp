@@ -57,9 +57,20 @@ struct DctEntry {
     std::int16_t level = 0;
 };
 
+// Two levels: the first `bits - shift` bits select an entry of `first`. A code with more bits (only the codes that start with six zero
+// bits) has the mark kSecond there, and the remaining `shift` bits select its entry in `second`. The flat table of 2^16 entries
+// (256 KB) was mostly not in the data cache of the A53 (32 KB). at() gives for each index the same entry as the flat table.
 struct DctLookup {
-    unsigned bits = 0;
-    std::vector<DctEntry> entries;
+    static constexpr std::uint8_t kSecond = 0xFF;
+    unsigned bits = 0, shift = 0;
+    std::vector<DctEntry> first, second;
+
+    // index: the next `bits` bits of the input
+    [[gnu::always_inline]] const DctEntry &at(std::uint32_t index) const {
+        const DctEntry &e = first[index >> shift];
+        if (e.length != kSecond) [[likely]] return e;
+        return second[(static_cast<std::uint32_t>(static_cast<std::uint16_t>(e.level)) << shift) | (index & ((1u << shift) - 1u))];
+    }
 };
 
 template <std::size_t N>
@@ -78,10 +89,25 @@ template <std::size_t N>
 DctLookup build(const Dct (&table)[N]) {
     DctLookup l;
     for (const Dct &e : table) l.bits = std::max<unsigned>(l.bits, e.length);
-    l.entries.resize(std::size_t{1} << l.bits);
+    std::vector<DctEntry> flat(std::size_t{1} << l.bits);
     for (const Dct &e : table) {
         const unsigned shift = l.bits - e.length;
-        for (std::uint32_t i = 0; i < (1u << shift); ++i) l.entries[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.run, e.level};
+        for (std::uint32_t i = 0; i < (1u << shift); ++i) flat[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.run, e.level};
+    }
+    l.shift = l.bits > 10 ? l.bits - 10 : 0;
+    const std::size_t part = std::size_t{1} << l.shift;
+    l.first.resize(flat.size() / part);
+    for (std::size_t p = 0; p < l.first.size(); ++p) {
+        const DctEntry *f = flat.data() + p * part;
+        bool same = true;
+        for (std::size_t i = 1; i < part; ++i)
+            same = same && f[i].length == f[0].length && f[i].run == f[0].run && f[i].level == f[0].level;
+        if (same) {
+            l.first[p] = f[0];
+        } else {
+            l.first[p] = {DctLookup::kSecond, 0, static_cast<std::int16_t>(l.second.size() / part)};
+            l.second.insert(l.second.end(), f, f + part);
+        }
     }
     return l;
 }
@@ -288,7 +314,7 @@ int read_dc_diff(int channel) {
 
 bool read_coefficient(const DctLookup &l, int &run, int &level) {
     std::size_t avail;
-    const DctEntry &e = l.entries[peek_soft(l.bits, avail)];
+    const DctEntry &e = l.at(static_cast<std::uint32_t>(peek_soft(l.bits, avail)));
     if (!e.length) {
         if (avail < l.bits) throw NeedData{};
         throw BadCode{};
@@ -314,22 +340,86 @@ bool read_coefficient(const DctLookup &l, int &run, int &level) {
     return true;
 }
 
+inline std::int16_t round_clamp(double v) { return static_cast<std::int16_t>(std::clamp(static_cast<int>(std::floor(v + 0.5)), -256, 255)); }
+
+// One output row: floor(v + 0.5), limited to -256 to 255. On AArch64 FCVTMS does the floor and the conversion in one instruction
+// (the values are far inside the int32 range: 64 coefficients of 2048 at the most, times 0.5).
+inline void round_row(const double *acc, std::int16_t *o) {
+#if defined(__aarch64__)
+    const float64x2_t half = vdupq_n_f64(0.5);
+    int32x4_t w[2];
+    for (int i = 0; i < 2; ++i) {
+        const int64x2_t lo = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(acc + i * 4), half));
+        const int64x2_t hi = vcvtmq_s64_f64(vaddq_f64(vld1q_f64(acc + i * 4 + 2), half));
+        w[i] = vminq_s32(vmaxq_s32(vcombine_s32(vmovn_s64(lo), vmovn_s64(hi)), vdupq_n_s32(-256)), vdupq_n_s32(255));
+    }
+    vst1q_s16(o, vcombine_s16(vmovn_s32(w[0]), vmovn_s32(w[1])));
+#else
+    for (int x = 0; x < 8; ++x) o[x] = round_clamp(acc[x]);
+#endif
+}
+
+// DctLookup::at against the flat table (one entry for each value of the next 16 bits), for both DCT tables. Returns the number of
+// indices with a different entry. For the test ps2iputest.
+int dct_table_mismatches() {
+    int bad = 0;
+    auto check = [&bad](const DctLookup &l, const auto &table) {
+        std::vector<DctEntry> flat(std::size_t{1} << l.bits);
+        for (const Dct &e : table) {
+            const unsigned shift = l.bits - e.length;
+            for (std::uint32_t i = 0; i < (1u << shift); ++i) flat[(static_cast<std::uint32_t>(e.code) << shift) | i] = {e.length, e.run, e.level};
+        }
+        for (std::uint32_t i = 0; i < flat.size(); ++i) {
+            const DctEntry &e = l.at(i);
+            if (e.length != flat[i].length || e.run != flat[i].run || e.level != flat[i].level) ++bad;
+        }
+    };
+    check(tables().dct0, kDctTable0);
+    check(tables().dct1, kDctTable1);
+    return bad;
+}
+
+// The plain 8 x 8 x 8 sums, the reference of idct for idct_check.
+void idct_plain(const int *in, std::int16_t *out) {
+    const Tables &t = tables();
+    double rows[8][8];
+    for (int v = 0; v < 8; ++v)
+        for (int x = 0; x < 8; ++x) {
+            double acc = 0;
+            for (int u = 0; u < 8; ++u) acc += t.cosines_t[u][x] * static_cast<double>(in[v * 8 + u]);
+            rows[v][x] = acc;
+        }
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            double acc = 0;
+            for (int v = 0; v < 8; ++v) acc += t.cosines[y][v] * rows[v][x];
+            out[y * 8 + x] = round_clamp(acc);
+        }
+}
+
 void idct(const int *in, std::int16_t *out) {
     // Same sums in the same order as the plain 8 x 8 x 8 version, but the terms whose coefficient is zero are left out: such a term adds
     // +0.0 or -0.0, and a sum that starts at +0.0 is never -0.0 (round to nearest), so the sum and the picture stay bit for bit the
     // same. A video block has few non-zero coefficients, so most of the 1024 multiplications are gone (docs/speed-cpu.md).
     // The eight outputs of a row are summed side by side (one coefficient added to all eight, in the order of the coefficients), which
     // is the same sum for every output as one at a time, only the compiler can now do four or two of them in one instruction.
+    // Two shapes need less (test idct_check). cos(0) is exactly 1, thus the column u = 0 of the table has one value for all x, and the
+    // column v = 0 one value for all y. Only row 0 live (10 % of the blocks of the GoW2 video): the eight output rows are equal.
+    // Only coefficients with u = 0 (12 %): each row of the first pass has one value, thus each output row too.
     const Tables &t = tables();
     alignas(32) double rows[8][8];
     int live[8], live_rows = 0;
+    bool column0 = true;
     for (int v = 0; v < 8; ++v) {
         const int *row = in + v * 8;
-        int at[8], count = 0;
-        for (int u = 0; u < 8; ++u)
-            if (row[u]) at[count++] = u;
+        int at[9], count = 0;
+        for (int u = 0; u < 8; ++u) {  // without a branch: the coefficients are random, a branch was often predicted wrong
+            at[count] = u;
+            count += row[u] != 0;
+        }
         if (!count) continue;  // an all-zero row adds nothing in the second pass either
         live[live_rows++] = v;
+        if (count > 1 || at[0]) column0 = false;
         double acc[8] = {};
         for (int k = 0; k < count; ++k) {
             const double w = row[at[k]];
@@ -338,6 +428,23 @@ void idct(const int *in, std::int16_t *out) {
         }
         for (int x = 0; x < 8; ++x) rows[v][x] = acc[x];
     }
+    if (live_rows == 1 && live[0] == 0) {
+        const double cy = t.cosines[0][0];
+        double acc[8] = {};
+        for (int x = 0; x < 8; ++x) acc[x] += cy * rows[0][x];
+        round_row(acc, out);
+        for (int y = 1; y < 8; ++y) std::memcpy(out + y * 8, out, 16);
+        return;
+    }
+    if (column0) {
+        for (int y = 0; y < 8; ++y) {
+            double acc = 0;
+            for (int k = 0; k < live_rows; ++k) acc += t.cosines[y][live[k]] * rows[live[k]][0];
+            const std::int16_t o = round_clamp(acc);
+            for (int x = 0; x < 8; ++x) out[y * 8 + x] = o;
+        }
+        return;
+    }
     for (int y = 0; y < 8; ++y) {
         double acc[8] = {};
         for (int k = 0; k < live_rows; ++k) {
@@ -345,7 +452,7 @@ void idct(const int *in, std::int16_t *out) {
             const double *r = rows[live[k]];
             for (int x = 0; x < 8; ++x) acc[x] += cy * r[x];
         }
-        for (int x = 0; x < 8; ++x) out[y * 8 + x] = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::floor(acc[x] + 0.5)), -256, 255));
+        round_row(acc, out + y * 8);
     }
 }
 
@@ -391,7 +498,7 @@ void decode_block(std::int16_t *out, int channel, bool intra, std::uint32_t qsc)
                 g_bit += table_one ? 4 : 2;
                 break;
             }
-            const DctEntry &e = table.entries[w >> (64 - table.bits)];
+            const DctEntry &e = table.at(static_cast<std::uint32_t>(w >> (64 - table.bits)));
             if (!e.length) throw BadCode{};
             unsigned used = e.length;
             int run, level;
@@ -1022,6 +1129,31 @@ int convert_check(unsigned seed, int blocks) {
     g_out.clear();
     g_th0 = keep0;
     g_th1 = keep1;
+    return bad;
+}
+
+// DctLookup::at against the flat tables, for the test ps2iputest (dct_table_mismatches).
+int dct_table_check() { return dct_table_mismatches(); }
+
+// idct against idct_plain on random blocks of the shapes that a video has: few coefficients, only row 0, only column 0, the DC
+// alone, a full block. Returns the number of blocks with a different output. For the test ps2iputest.
+int idct_check(unsigned seed, int blocks) {
+    std::uint32_t x = seed ? seed : 1u;
+    auto next = [&x] { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return x; };
+    int bad = 0;
+    for (int n = 0; n < blocks; ++n) {
+        int in[64] = {};
+        const int shape = n % 5, count = shape == 4 ? 64 : 1 + static_cast<int>(next() % 8);
+        for (int i = 0; i < count; ++i) {
+            const int r = static_cast<int>(next() % 8), at = shape == 1 ? r : shape == 2 ? r * 8 : shape == 3 ? 0 : static_cast<int>(next() % 64);
+            in[at] = static_cast<int>(next() % 4096) - 2048;
+        }
+        if (n % 7 == 0) in[63] = 1;  // the mismatch control of MPEG-2 sets the last coefficient
+        std::int16_t want[64], got[64];
+        idct_plain(in, want);
+        idct(in, got);
+        if (std::memcmp(want, got, sizeof want) != 0) ++bad;
+    }
     return bad;
 }
 
