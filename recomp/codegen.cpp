@@ -206,6 +206,7 @@ struct SplitCount {
     std::size_t guards = 0, exits = 0, grouped = 0, based = 0;
     std::size_t budget_units = 0, budget_calls = 0;
     std::size_t inlined = 0;
+    std::size_t preempt_exits = 0;
 };
 
 namespace {
@@ -417,6 +418,47 @@ std::string group_guards(const std::string &hot, SplitCount &count, bool base, s
     return out;
 }
 
+// The preemption check of a back edge leaves the hot function (CodegenOptions::preempt_exit, option --preempt-exit of
+// eerecomp). Reason: a back edge of a hot function had the check "if (c.budget < 0 && preempt(c)) { ... }" in the loop.
+// preempt gets the Cpu, thus the compiler must expect that it changed each register. It loaded the registers that the
+// loop does not change again in each pass, and it did not keep them in host registers (KNOWLEDGE K307 of fpga-recomp).
+// With the pass the check leaves the hot function with a tail call to <unit>_pre. That function calls preempt and goes
+// back to the hot function at the entry of the label. Then the loop has no call. Only a label with an entry number of
+// the hot function gets the change. The address for kUnwind goes to the static variable <unit>_pc, not to c.pc: the
+// pc of the Cpu stays as before for preempt. The result is the same: preempt runs at the same point, and the code
+// continues at the same label.
+std::string preempt_exits(const std::string &hot, const std::string &fn, const std::map<std::string, std::string> &ids,
+                          std::size_t &count) {
+    static const std::string head = "if (c.budget < 0 && preempt(c)) { c.pc = ";
+    static const std::string mid = " | kUnwind; return; } goto ";
+    std::string out;
+    std::size_t a = 0;
+    for (std::size_t p; (p = hot.find(head, a)) != std::string::npos;) {
+        const std::size_t pc_at = p + head.size();
+        const std::size_t m = hot.find(mid, pc_at);
+        const std::size_t semi = m == std::string::npos ? m : hot.find(';', m + mid.size());
+        if (semi == std::string::npos || hot.find('\n', pc_at) < semi) {
+            out += hot.substr(a, pc_at - a);
+            a = pc_at;
+            continue;
+        }
+        const std::string pc = hot.substr(pc_at, m - pc_at), label = hot.substr(m + mid.size(), semi - m - mid.size());
+        const auto id = ids.find(label);
+        if (id == ids.end()) {
+            out += hot.substr(a, semi + 1 - a);
+            a = semi + 1;
+            continue;
+        }
+        out += hot.substr(a, p - a);
+        out += std::format("if (c.budget < 0) [[unlikely]] {{ {}_pc = {}; [[clang::musttail]] return {}_pre(c, {}u, depth); }} goto {};", fn, pc,
+                           fn, id->second, label);
+        a = semi + 1;
+        ++count;
+    }
+    out += hot.substr(a);
+    return out;
+}
+
 // The budget of a hot function in a local variable (CodegenOptions::local_budget, option --local-budget of eerecomp).
 // Reason: each block of a hot function loads c.budget, subtracts its cost and stores the result. The compiler must keep
 // the store, because each guard can leave the function. The next block loads the value again.
@@ -621,10 +663,23 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
     std::set<int> bases;
     if (groups) hot = group_guards(hot, count, options.group_base, bases);
     if (options.hot_inline_all || !options.hot_inline.empty()) hot = hot_inline(hot, options.hot_inline, options.hot_inline_all, count.inlined);
+    std::size_t exits = 0;
+    if (options.preempt_exit) hot = preempt_exits(hot, fn, ids, exits);
+    count.preempt_exits += exits;
 
     std::string out;
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
     out += std::format("__attribute__((cold, noinline)) static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
+    if (exits) {
+        out.pop_back();
+        out += std::format("\nvoid {0}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth);\n"
+                           "static std::uint32_t {0}_pc;\n"
+                           "[[gnu::noinline]] static void {0}_pre(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n"
+                           "    if (preempt(c)) {{ c.pc = {0}_pc | kUnwind; return; }}\n"
+                           "    [[clang::musttail]] return {0}(c, entry, depth);\n"
+                           "}}\n\n",
+                           fn);
+    }
     out += std::format("void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
     if (!bases.empty()) {
         std::string list;
@@ -1664,6 +1719,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         split.budget_units += generator.split().budget_units;
         split.budget_calls += generator.split().budget_calls;
         split.inlined += generator.split().inlined;
+        split.preempt_exits += generator.split().preempt_exits;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
             header << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
@@ -1732,6 +1788,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         std::printf("local budget: %zu hot functions, %zu calls with a copy of the budget\n", split.budget_units, split.budget_calls);
     if (!options.quiet && (options.hot_inline_all || !options.hot_inline.empty()))
         std::printf("hot inline: %zu operations with PS2_HOT_INLINE\n", split.inlined);
+    if (!options.quiet && options.preempt_exit) std::printf("preempt exit: %zu back edges leave the hot function\n", split.preempt_exits);
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }
 

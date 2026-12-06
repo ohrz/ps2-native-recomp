@@ -50,6 +50,9 @@ struct CodegenOptions {
     // A segment of VU0 macro operations checks the high results one time, not at each operation (eerecomp --defer-high,
     // see group_macro_ops in codegen.cpp). Needs hot_split.
     bool defer_high = false;
+    // The preemption check of a back edge in a hot function leaves the hot function (eerecomp --preempt-exit, see
+    // preempt_exits in codegen.cpp). Needs hot_split.
+    bool preempt_exit = false;
 };
 
 struct Translation {
