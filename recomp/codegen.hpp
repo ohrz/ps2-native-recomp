@@ -56,6 +56,10 @@ struct CodegenOptions {
     // More integer lines stay in a group of VU0 macro operations, which sets the FPCR mode one time (eerecomp --long-groups,
     // see group_macro_ops in codegen.cpp). Needs hot_split.
     bool long_groups = false;
+    // A small leaf function that a direct call reaches gets its own host function, and the direct calls go to it
+    // (eerecomp --leaf-functions N, see leaf_functions in codegen.cpp). N is the maximum number of lines of the leaf.
+    // 0: off. Needs hot_split and local_budget.
+    std::size_t leaf_lines = 0;
 };
 
 struct Translation {

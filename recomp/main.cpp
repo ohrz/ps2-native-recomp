@@ -122,7 +122,7 @@ std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
 }
 
 int usage() {
-    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--out dir] [--stats] [--hot-split [--guard-groups [--group-base]] [--local-budget] [--defer-high] [--preempt-exit] [--long-groups] [--hot-inline file|all]]\n");
+    std::fprintf(stderr, "usage: eerecomp <elf> [--entries file] [--modules dir] [--overlays dir] [--probes file] [--toggles file] [--out dir] [--stats] [--hot-split [--guard-groups [--group-base]] [--local-budget] [--defer-high] [--preempt-exit] [--long-groups] [--leaf-functions N] [--hot-inline file|all]]\n");
     std::fprintf(stderr, "       eerecomp --live-image <captured.bin> --base <hex> --stamp <hex> --out <dir> [--entry <hex>]... [--expect-name <base_crc>] [--dense-checks]\n");
     return 2;
 }
@@ -202,6 +202,7 @@ int main(int argc, char **argv) {
     }
     std::string elf_path = argv[1], entries_path, out, probes_path, toggles_path, modules_dir, overlays_dir, hot_inline_path;
     bool stats = false, hot_split = false, guard_groups = false, group_base = false, local_budget = false, defer_high = false, preempt_exit = false, long_groups = false;
+    std::size_t leaf_lines = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--entries" && i + 1 < argc) entries_path = argv[++i];
@@ -213,6 +214,7 @@ int main(int argc, char **argv) {
         else if (arg == "--defer-high") defer_high = true;
         else if (arg == "--preempt-exit") preempt_exit = true;
         else if (arg == "--long-groups") long_groups = true;
+        else if (arg == "--leaf-functions" && i + 1 < argc) leaf_lines = static_cast<std::size_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--hot-inline" && i + 1 < argc) hot_inline_path = argv[++i];
         else if (arg == "--out" && i + 1 < argc) out = argv[++i];
         else if (arg == "--probes" && i + 1 < argc) probes_path = argv[++i];
@@ -350,6 +352,7 @@ int main(int argc, char **argv) {
             options.defer_high = hot_split && defer_high;
             options.preempt_exit = hot_split && preempt_exit;
             options.long_groups = hot_split && long_groups;
+            options.leaf_lines = options.local_budget ? leaf_lines : 0;
             // --hot-inline: a file with one key "<label> <segment>" on each line (scripts/hot_inline.py), or "all"
             if (hot_split && hot_inline_path == "all") options.hot_inline_all = true;
             else if (hot_split && !hot_inline_path.empty()) {

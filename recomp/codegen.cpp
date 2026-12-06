@@ -738,6 +738,162 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
     return out;
 }
 
+// Leaf functions (CodegenOptions::leaf_lines, option --leaf-functions of eerecomp). A hot unit function saves many
+// registers and goes to an entry through a jump table. A small leaf function pays this cost at each call. This pass runs
+// after all units of the main program are written. For each target of a direct call (unit_X(c, N, depth + 1u)) it looks
+// at the region of the hot function from the label of the entry to the first return through r31. The region becomes a
+// copy in its own function unit_X_lN when it has:
+//  - no call, no tail call, no preemption check, no back edge and no goto out of the region,
+//  - at most leaf_lines lines and balanced braces (a group of VU0 macro operations ends in the region),
+//  - the guard of each group base (PS2_HOT_GB) in the region before the accesses of the group (PS2_HOT_NB).
+// The function has the prototype of the unit function. A guard that fails goes to the slow function of the unit with its
+// key, as in the unit function. The direct calls go to the leaf function. The unit function keeps the region for its
+// entry switch, the hand-backs of the slow function and the indirect calls. Needs the local budget: the region must end
+// with the store of the budget.
+namespace leaf {
+
+constexpr std::string_view kEnd = "c.pc = t; { c.budget = bud; return; } }";
+
+std::size_t count_of(const std::string &s, std::string_view what) {
+    std::size_t n = 0;
+    for (std::size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + what.size())) ++n;
+    return n;
+}
+
+// Calls "unit_XXXX(c, N, depth + 1u)" of the main program in a text: f(start, end, unit name, entry).
+template <typename F>
+void for_each_call(const std::string &text, F &&f) {
+    static constexpr std::string_view tail = "u, depth + 1u)";
+    for (std::size_t at = text.find("unit_"); at != std::string::npos; at = text.find("unit_", at + 1)) {
+        if (at > 0 && (std::isalnum(static_cast<unsigned char>(text[at - 1])) || text[at - 1] == '_')) continue;
+        if (at + 13 > text.size()) break;
+        bool hex4 = true;
+        for (std::size_t k = at + 5; k < at + 9; ++k) hex4 = hex4 && (std::isdigit(static_cast<unsigned char>(text[k])) || (text[k] >= 'A' && text[k] <= 'F'));
+        if (!hex4 || text.compare(at + 9, 4, "(c, ") != 0) continue;
+        std::size_t q = at + 13;
+        while (q < text.size() && std::isdigit(static_cast<unsigned char>(text[q]))) ++q;
+        if (q == at + 13 || q - (at + 13) > 6 || text.compare(q, tail.size(), tail) != 0) continue;
+        f(at, q + tail.size(), text.substr(at, 9), static_cast<std::uint32_t>(std::stoul(text.substr(at + 13, q - (at + 13)))));
+    }
+}
+
+std::optional<std::string> region(const std::string &body, const std::string &label, std::size_t max_lines) {
+    const std::size_t at = body.find("\n" + label + ":\n");
+    if (at == std::string::npos) return std::nullopt;
+    const std::size_t end = body.find(kEnd, at);
+    const std::size_t stop = end == std::string::npos ? end : body.find('\n', end);
+    if (stop == std::string::npos) return std::nullopt;
+    const std::string part = body.substr(at + 1, stop - at);
+    if (count_of(part, "\n") > max_lines) return std::nullopt;
+    for (const std::string_view bad : {"depth + 1u", "musttail", "dispatch_entry", "kUnwind", "preempt", "call(c", "dispatch(c"})
+        if (part.find(bad) != std::string::npos) return std::nullopt;
+    std::map<std::string, std::size_t> labels;
+    static const std::regex label_line(R"(^([A-Za-z_][A-Za-z0-9_]*):$)");
+    std::smatch m;
+    for (std::size_t a = 0; a < part.size();) {
+        const std::size_t b = part.find('\n', a);
+        const std::string l = part.substr(a, b - a);
+        if (std::regex_match(l, m, label_line)) labels[m[1].str()] = a;
+        a = b + 1;
+    }
+    for (std::size_t g = part.find("goto "); g != std::string::npos; g = part.find("goto ", g + 5)) {
+        const std::size_t e = part.find(';', g);
+        const std::string target = part.substr(g + 5, e - g - 5);
+        if (target == "slow_exit") continue;
+        const auto it = labels.find(target);
+        if (it == labels.end() || it->second < g) return std::nullopt;  // out of the region, or a back edge
+    }
+    if (count_of(part, "{") != count_of(part, "}")) return std::nullopt;
+    if (count_of(part, "vu::fpcr_on") != count_of(part, "vu::fpcr_off(fpcr_old); }")) return std::nullopt;
+    for (std::size_t n = part.find("_NB(ps2_gb"); n != std::string::npos; n = part.find("_NB(ps2_gb", n + 1)) {
+        std::size_t e = n + 10;  // "ps2_gb" and the number of the register
+        while (e < part.size() && std::isdigit(static_cast<unsigned char>(part[e]))) ++e;
+        const std::string base = part.substr(n + 4, e - n - 4);
+        bool set = false;
+        for (std::size_t g = part.find("_GB("); g != std::string::npos && g < n && !set; g = part.find("_GB(", g + 1)) {
+            const std::size_t semicolon = part.find(';', g), b = part.find(", " + base + ", ", g);
+            set = b < n && b < semicolon;
+        }
+        if (!set) return std::nullopt;
+    }
+    const std::size_t ra = part.rfind("c.r[31].w[0]");
+    if (ra == std::string::npos || part.size() - ra > 300) return std::nullopt;
+    return part;
+}
+
+}  // namespace leaf
+
+struct LeafCount {
+    std::size_t functions = 0, sites = 0;
+};
+
+LeafCount leaf_functions(const fs::path &dir, const std::vector<std::string> &names, std::size_t max_lines, std::ostringstream &header) {
+    LeafCount count;
+    std::map<std::string, std::string> text;
+    for (const std::string &n : names) {
+        if (!n.starts_with("unit_")) continue;
+        std::ifstream in(dir / (n + ".cpp"), std::ios::binary);
+        text[n] = std::string((std::istreambuf_iterator<char>(in)), {});
+    }
+    std::set<std::pair<std::string, std::uint32_t>> targets;
+    for (const auto &[n, t] : text)
+        leaf::for_each_call(t, [&](std::size_t, std::size_t, const std::string &unit, std::uint32_t entry) { targets.insert({unit, entry}); });
+    std::map<std::pair<std::string, std::uint32_t>, std::string> leaves;
+    static const std::regex entry_case(R"(^    case (\d+)u: goto ([A-Za-z_][A-Za-z0-9_]*);$)");
+    std::smatch m;
+    for (auto &[n, t] : text) {
+        const std::size_t h0 = t.find(std::format("\nvoid {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", n));
+        const std::size_t h1 = h0 == std::string::npos ? h0 : t.find("\nslow_exit:\n", h0);
+        if (h1 == std::string::npos) continue;
+        const std::string body = t.substr(h0, h1 - h0);
+        std::string decl;
+        std::map<std::uint32_t, std::string> cases;
+        for (std::size_t a = 1; a < body.size();) {
+            const std::size_t b = body.find('\n', a);
+            const std::string l = body.substr(a, b - a);
+            if (l.starts_with("    std::uintptr_t ps2_gb")) decl = "    [[maybe_unused]] " + l.substr(4) + '\n';
+            else if (std::regex_match(l, m, entry_case)) cases[static_cast<std::uint32_t>(std::stoul(m[1].str()))] = m[2].str();
+            else if (l.starts_with("    default:")) break;
+            a = b + 1;
+        }
+        std::string functions;
+        for (auto it = targets.lower_bound({n, 0}); it != targets.end() && it->first == n; ++it) {
+            const auto c = cases.find(it->second);
+            if (c == cases.end()) continue;
+            const std::optional<std::string> part = leaf::region(body, c->second, max_lines);
+            if (!part) continue;
+            const std::string fn = std::format("{}_l{}", n, it->second);
+            leaves[*it] = fn;
+            functions += std::format("\n// The leaf function of the entry {} ({}): a copy of its region in {} (--leaf-functions).\n"
+                                     "void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n{}"
+                                     "    std::int32_t bud = c.budget;\n{}slow_exit:\n    c.budget = bud;\n"
+                                     "    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n",
+                                     it->second, c->second, n, fn, decl, *part, n);
+        }
+        if (functions.empty()) continue;
+        const std::size_t end = t.find("\n}\n", h1);
+        if (end == std::string::npos) throw std::runtime_error("leaf functions: no end of the hot function of " + n);
+        t.insert(end + 3, functions);
+    }
+    for (auto &[n, t] : text) {
+        std::string out;
+        std::size_t last = 0;
+        leaf::for_each_call(t, [&](std::size_t at, std::size_t end, const std::string &unit, std::uint32_t entry) {
+            const auto l = leaves.find({unit, entry});
+            if (l == leaves.end()) return;
+            out.append(t, last, at - last);
+            out += l->second + "(c, 0u, depth + 1u)";
+            last = end;
+            ++count.sites;
+        });
+        out.append(t, last);
+        write_if_changed(dir / (n + ".cpp"), out);
+    }
+    for (const auto &[key, fn] : leaves) header << "void " << fn << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+    count.functions = leaves.size();
+    return count;
+}
+
 struct UnitRow {
     std::uint32_t base;
     std::uint32_t size;
@@ -1772,6 +1928,9 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         }
         ++module_count;
     }
+    LeafCount leaves;
+    if (options.hot_split && options.local_budget && options.leaf_lines)
+        leaves = leaf_functions(ps2::os::path(options.output), unit_names, options.leaf_lines, header);
     header << "}\n";
     if (module_count) table << "const ps2::ModuleInfo kModules[] = {\n" << modules.str() << "};\n\n";
     if (live) {
@@ -1816,6 +1975,8 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     if (!options.quiet && (options.hot_inline_all || !options.hot_inline.empty()))
         std::printf("hot inline: %zu operations with PS2_HOT_INLINE\n", split.inlined);
     if (!options.quiet && options.preempt_exit) std::printf("preempt exit: %zu back edges leave the hot function\n", split.preempt_exits);
+    if (!options.quiet && options.leaf_lines)
+        std::printf("leaf functions: %zu functions, %zu direct calls\n", leaves.functions, leaves.sites);
     if (!options.quiet) std::printf("%zu units written to %s\n", written, options.output.c_str());
 }
 
