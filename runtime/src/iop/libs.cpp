@@ -1668,6 +1668,7 @@ void libs_state(ps2::state::Stream &s) {
 namespace ps2::iop {
 
 void vblank(bool start) {
+    if (start) aot::protect_code();
     hw::raise_interrupt(start ? 0u : 11u);
     kernel::vblank_edge(start);
 }

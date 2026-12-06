@@ -306,7 +306,16 @@ def main():
         if n % 2:
             terms.append(f'(code32(m + {4 * (n - 1)}) ^ 0x{g.word(u32(pc + 4 * (n - 1))):08X}u)')
         out.append(f'    const std::uint8_t *m = ps2::iop::g_ram + 0x{base:06X}u;')
-        out.append('    if (' + ' | '.join(terms) + ') return kStale;')
+        check = '(' + ' | '.join(terms) + ')'
+        if base >> 12 == (base + 4 * n - 1) >> 12:
+            # a block in one page checks its code only when its page changed (PS2_IOP_PROTECT, iop_aot.hpp)
+            out.append('    static std::uint32_t seen = kUnseen;')
+            out.append(f'    if (const std::uint32_t epoch = code_epoch(0x{base >> 12:03X}u); epoch != seen) [[unlikely]] {{')
+            out.append(f'        if {check} return kStale;')
+            out.append('        if (!(epoch & 1u)) seen = epoch;')
+            out.append('    }')
+        else:
+            out.append(f'    if {check} return kStale;')
         out.append('    std::uint32_t *r = c.r;')
         out.append('    bool slow = false;')
         out.append('    (void)slow;')

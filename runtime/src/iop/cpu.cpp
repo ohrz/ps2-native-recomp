@@ -1,15 +1,24 @@
 #include "iop.hpp"
 #include "kernel.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <csignal>
+#include <sys/mman.h>
+#include <unistd.h>
+#define PS2_IOP_PROTECT_OK 1
+#endif
+
 namespace ps2::iop {
 
-alignas(64) std::uint8_t g_ram[kRamSize + 16];
+// page aligned: PS2_IOP_PROTECT makes pages of it read-only (aot::protect_code)
+alignas(4096) std::uint8_t g_ram[kRamSize + 16];
 Cpu g_cpu;
 
 namespace {
@@ -79,7 +88,86 @@ enum Mode { kFast, kProbing, kCounting };
 
 namespace aot {
 
+constexpr std::uint32_t kPage = 4096, kPages = kRamSize / kPage;
+std::uint32_t g_code_epoch[kPages];
+
+namespace {
+std::vector<std::uint8_t> g_page_blocks;  // 1: the page holds a compiled block that is in one page
+// A page that the game writes again after its protection (data next to the code) stays writable for a longer time at each
+// new write: 2^n - 1 vblanks after the n-th write (n at most 10). Its blocks check their code at each run, as without the
+// protection. Each write after a protection costs a signal and two mprotect calls (with a TLB flush on all cores).
+std::vector<std::uint8_t> g_page_writes, g_page_was_protected;
+std::vector<std::uint16_t> g_page_wait;
+bool g_protect = false;
+std::atomic<std::uint64_t> g_faults{0};
+std::uint64_t g_reprotects = 0, g_vblanks = 0;
+#if PS2_IOP_PROTECT_OK
+struct sigaction g_old_segv{};
+bool g_handler = false;
+
+void on_segv(int sig, siginfo_t *info, void *context) {
+    const auto at = reinterpret_cast<std::uintptr_t>(info->si_addr) - reinterpret_cast<std::uintptr_t>(g_ram);
+    if (at < kRamSize && g_page_blocks[at / kPage]) {
+        const std::uint32_t page = static_cast<std::uint32_t>(at / kPage);
+        // the epoch first, then the write: a block that runs after the write sees the odd epoch
+        __atomic_fetch_or(&g_code_epoch[page], 1u, __ATOMIC_SEQ_CST);
+        mprotect(g_ram + std::size_t{page} * kPage, kPage, PROT_READ | PROT_WRITE);
+        g_faults.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // not a page of this protection: the handler from before (host/main.cpp writes the reason of the crash)
+    if (g_old_segv.sa_flags & SA_SIGINFO) {
+        if (g_old_segv.sa_sigaction) return g_old_segv.sa_sigaction(sig, info, context);
+    } else if (g_old_segv.sa_handler != SIG_DFL && g_old_segv.sa_handler != SIG_IGN) {
+        return g_old_segv.sa_handler(sig);
+    }
+    std::signal(sig, SIG_DFL);  // the instruction runs again and stops the program
+}
+#endif
+}
+
+void protect_code() {
+    if (!g_protect) return;
+#if PS2_IOP_PROTECT_OK
+    if (!g_handler) {
+        struct sigaction sa{};
+        sa.sa_sigaction = on_segv;
+        sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGSEGV, &sa, &g_old_segv);
+        g_handler = true;
+    }
+    for (std::uint32_t page = 0; page < kPages; ++page) {
+        if (!g_page_blocks[page] || !(code_epoch(page) & 1u)) continue;
+        if (g_page_was_protected[page]) {  // odd after a protection: a write
+            g_page_was_protected[page] = 0;
+            if (g_page_writes[page] < 10) ++g_page_writes[page];
+            g_page_wait[page] = static_cast<std::uint16_t>((1u << g_page_writes[page]) - 1u);
+        }
+        if (g_page_wait[page]) {
+            --g_page_wait[page];
+            continue;
+        }
+        g_page_was_protected[page] = 1;
+        // a new even epoch first, then read-only: a write before the mprotect is in the memory when a block checks its code
+        // after this call, and a write after it stops at the fault
+        __atomic_store_n(&g_code_epoch[page], (code_epoch(page) | 1u) + 1u, __ATOMIC_SEQ_CST);
+        mprotect(g_ram + std::size_t{page} * kPage, kPage, PROT_READ);
+        ++g_reprotects;
+    }
+    if (++g_vblanks % 1200 == 0)
+        std::fprintf(stderr, "[iop] code protection: %llu faults, %llu protections in %llu vblanks\n",
+                     static_cast<unsigned long long>(g_faults.load()), static_cast<unsigned long long>(g_reprotects),
+                     static_cast<unsigned long long>(g_vblanks));
+#endif
+}
+
 void register_blocks(const Block *blocks, std::uint32_t count) {
+    for (std::uint32_t &e : g_code_epoch) e = 1u;  // odd: each block checks its code
+    g_page_blocks.assign(kPages, 0);
+    g_page_writes.assign(kPages, 0);
+    g_page_was_protected.assign(kPages, 0);
+    g_page_wait.assign(kPages, 0);
     std::uint32_t size = 1024;
     while (size < count * 4u) size *= 2;
     g_block_table.assign(size, aot::Block{kNoBlock, 0, nullptr});
@@ -90,6 +178,15 @@ void register_blocks(const Block *blocks, std::uint32_t count) {
         g_block_table[i] = blocks[k];
     }
     if (std::getenv("PS2_IOP_AOT_OFF")) g_block_table.clear();
+#if PS2_IOP_PROTECT_OK
+    const char *protect = std::getenv("PS2_IOP_PROTECT");
+    g_protect = protect && protect[0] == '1' && !g_block_table.empty() && sysconf(_SC_PAGESIZE) == static_cast<long>(kPage);
+    if (g_protect)
+        for (std::uint32_t k = 0; k < count; ++k) {
+            const std::uint32_t first = (blocks[k].pc & 0x1FFFFFFFu) & (kRamSize - 1), last = first + blocks[k].len * 4u - 1u;
+            if (first / kPage == last / kPage && last < kRamSize) g_page_blocks[first / kPage] = 1;
+        }
+#endif
     static bool told = false;
     if (!told && count) std::fprintf(stderr, "[iop] %u compiled blocks%s\n", count, g_block_table.empty() ? " (off)" : "");
     told = told || count;
