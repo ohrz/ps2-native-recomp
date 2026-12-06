@@ -248,7 +248,7 @@ bool has_code(std::uint32_t pc) {
     return instance_for(pc, true) != nullptr;
 }
 
-void dispatch(PS2_NE Cpu &c, std::uint32_t, std::uint32_t depth) {
+PS2_UNIT_CC void dispatch(PS2_NE Cpu &c, std::uint32_t, std::uint32_t depth) {
     const std::uint32_t pc = c.pc;
     if (pc & kUnwind) return;
     if (pc == kHandlerReturn || pc == kIdle) return;
@@ -280,7 +280,7 @@ void dispatch(PS2_NE Cpu &c, std::uint32_t, std::uint32_t depth) {
     u->function(c, id, depth);
 }
 
-void call(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth) {
+PS2_UNIT_CC void call(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth) {
     c.pc = target;
     if (depth >= kMaxDepth) return;
     dispatch(c, 0, depth);

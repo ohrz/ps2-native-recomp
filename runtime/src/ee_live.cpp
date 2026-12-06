@@ -169,13 +169,14 @@ void say(const char *format, auto... args) {
 EeLiveHost &host() {
     static EeLiveHost h = [] {
         EeLiveHost x{};
-        x.layout = static_cast<std::uint64_t>(sizeof(Cpu)) | (static_cast<std::uint64_t>(sizeof(EeLiveHost)) << 32);
+        x.layout = static_cast<std::uint64_t>(sizeof(Cpu)) | (static_cast<std::uint64_t>(sizeof(EeLiveHost)) << 32) | (PS2_UNIT_CC_ID << 63);
         x.ram = g_ram;
         x.spr = g_spr;
         x.watch_on = g_watch_on;
         x.watch_base = g_watch_base;
         x.watch_end = g_watch_end;
         x.dispatch = &ps2::dispatch;
+        x.call = &ps2::call;
 #define X(R, name, params, args) x.name = &ps2::name;
         PS2_EE_LIVE_FUNCTIONS(X)
 #undef X

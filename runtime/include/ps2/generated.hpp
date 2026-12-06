@@ -10,7 +10,7 @@
 
 namespace ps2 {
 
-using UnitFn = void (*)(Cpu &, std::uint32_t entry, std::uint32_t depth);
+using UnitFn = void (PS2_UNIT_CC *)(Cpu &, std::uint32_t entry, std::uint32_t depth);
 
 inline constexpr std::uint32_t kMaxDepth = 192;
 
@@ -42,8 +42,8 @@ void add_modules(const ModuleInfo *modules, std::uint32_t count);
 // True when some module of a code window is in place (its checked words are what the memory holds now) where pc is.
 bool window_module_in_place(std::uint32_t pc);
 
-void dispatch(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);
-void call(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth);
+PS2_UNIT_CC void dispatch(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);
+PS2_UNIT_CC void call(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth);
 void bad_entry(PS2_NE Cpu &c, std::uint32_t unit_base);
 bool preempt(PS2_NE Cpu &c);
 

@@ -60,6 +60,9 @@ struct CodegenOptions {
     // (eerecomp --leaf-functions N, see leaf_functions in codegen.cpp). N is the maximum number of lines of the leaf.
     // 0: off. Needs hot_split and local_budget.
     std::size_t leaf_lines = 0;
+    // The unit functions get the macro PS2_UNIT_CC (eerecomp --unit-cc, ps2/attr.hpp). With the runtime option
+    // PS2_PRESERVE_NONE it is the calling convention preserve_none: a unit function saves no register at its entry.
+    bool unit_cc = false;
 };
 
 struct Translation {

@@ -14,6 +14,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(PS2_GENERATED "" CACHE PATH "Folder with the C++ generated for a game")
+# The unit functions, dispatch and call with the calling convention preserve_none (PS2_UNIT_CC in ps2/generated.hpp).
+# Needs clang 19 or newer and units from eerecomp --unit-cc.
+option(PS2_PRESERVE_NONE "Calling convention preserve_none for the unit functions" OFF)
+if(PS2_PRESERVE_NONE)
+    add_compile_definitions(PS2_PRESERVE_NONE)
+endif()
 set(PS2_RUNTIME_LIB "" CACHE FILEPATH "libps2runtime.a built earlier from this source tree (scripts/runtime.sh); a game links it instead of compiling the runtime again")
 
 if(WIN32)

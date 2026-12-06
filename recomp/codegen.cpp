@@ -617,8 +617,13 @@ std::string hot_inline(const std::string &hot, const std::set<std::string> &keys
 
 }
 
+// eerecomp --unit-cc: the unit functions (also _slow, _pre and the leaf functions) get the macro PS2_UNIT_CC (ps2/attr.hpp).
+// With PS2_PRESERVE_NONE (cmake option of the runtime, clang 19 or later) it is the calling convention preserve_none.
+const char *unit_cc(const CodegenOptions &options) { return options.unit_cc ? "PS2_UNIT_CC " : ""; }
+
 std::string split_hot_slow(const std::string &text, const std::string &fn, SplitCount &count, const CodegenOptions &options) {
     const bool groups = options.guard_groups, budget = options.local_budget;
+    const char *const cc = unit_cc(options);
     std::vector<std::string> lines;
     for (std::size_t a = 0; a < text.size();) {
         std::size_t b = text.find('\n', a);
@@ -626,7 +631,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
         lines.push_back(text.substr(a, b - a));
         a = b + 1;
     }
-    const std::string head = std::format("void {}(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{", fn);
+    const std::string head = std::format("{}void {}(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{", cc, fn);
     const auto fail = [&] { return group_macro_ops(text, false); };
     std::size_t h = 0;
     while (h < lines.size() && lines[h] != head) ++h;
@@ -696,18 +701,18 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
 
     std::string out;
     for (std::size_t i = 0; i < h; ++i) out += lines[i] + '\n';
-    out += std::format("__attribute__((cold, noinline)) static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", fn);
+    out += std::format("__attribute__((cold, noinline)) static {}void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);\n\n", cc, fn);
     if (exits) {
         out.pop_back();
-        out += std::format("\nvoid {0}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth);\n"
+        out += std::format("\n{1}void {0}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth);\n"
                            "static std::uint32_t {0}_pc;\n"
-                           "[[gnu::noinline]] static void {0}_pre(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n"
+                           "[[gnu::noinline]] static {1}void {0}_pre(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n"
                            "    if (preempt(c)) {{ c.pc = {0}_pc | kUnwind; return; }}\n"
                            "    [[clang::musttail]] return {0}(c, entry, depth);\n"
                            "}}\n\n",
-                           fn);
+                           fn, cc);
     }
-    out += std::format("void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    out += std::format("{}void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", cc, fn);
     if (!bases.empty()) {
         std::string list;
         for (const int r : bases) list += std::format("{}ps2_gb{} = 0", list.empty() ? "" : ", ", r);
@@ -726,7 +731,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
         out += body;
         out += std::format("slow_exit:\n    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n\n", fn);
     }
-    out += std::format("static void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n", fn);
+    out += std::format("static {}void {}_slow(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {{\n", cc, fn);
     for (std::size_t i = h + 1; i < d; ++i) out += lines[i] + '\n';
     out += "    switch (entry) {\n";
     for (std::size_t k = 1; k <= number; ++k) out += std::format("    case {}u: goto S_{};\n", k, k);
@@ -827,7 +832,8 @@ struct LeafCount {
     std::size_t functions = 0, sites = 0;
 };
 
-LeafCount leaf_functions(const fs::path &dir, const std::vector<std::string> &names, std::size_t max_lines, std::ostringstream &header) {
+LeafCount leaf_functions(const fs::path &dir, const std::vector<std::string> &names, std::size_t max_lines, const char *cc,
+                         std::ostringstream &header) {
     LeafCount count;
     std::map<std::string, std::string> text;
     for (const std::string &n : names) {
@@ -842,7 +848,7 @@ LeafCount leaf_functions(const fs::path &dir, const std::vector<std::string> &na
     static const std::regex entry_case(R"(^    case (\d+)u: goto ([A-Za-z_][A-Za-z0-9_]*);$)");
     std::smatch m;
     for (auto &[n, t] : text) {
-        const std::size_t h0 = t.find(std::format("\nvoid {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", n));
+        const std::size_t h0 = t.find(std::format("\n{}void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n", cc, n));
         const std::size_t h1 = h0 == std::string::npos ? h0 : t.find("\nslow_exit:\n", h0);
         if (h1 == std::string::npos) continue;
         const std::string body = t.substr(h0, h1 - h0);
@@ -865,10 +871,10 @@ LeafCount leaf_functions(const fs::path &dir, const std::vector<std::string> &na
             const std::string fn = std::format("{}_l{}", n, it->second);
             leaves[*it] = fn;
             functions += std::format("\n// The leaf function of the entry {} ({}): a copy of its region in {} (--leaf-functions).\n"
-                                     "void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n{}"
+                                     "{}void {}(PS2_NE Cpu &__restrict c, std::uint32_t entry, std::uint32_t depth) {{\n{}"
                                      "    std::int32_t bud = c.budget;\n{}slow_exit:\n    c.budget = bud;\n"
                                      "    [[clang::musttail]] return {}_slow(c, entry, depth);\n}}\n",
-                                     it->second, c->second, n, fn, decl, *part, n);
+                                     it->second, c->second, n, cc, fn, decl, *part, n);
         }
         if (functions.empty()) continue;
         const std::size_t end = t.find("\n}\n", h1);
@@ -889,7 +895,7 @@ LeafCount leaf_functions(const fs::path &dir, const std::vector<std::string> &na
         out.append(t, last);
         write_if_changed(dir / (n + ".cpp"), out);
     }
-    for (const auto &[key, fn] : leaves) header << "void " << fn << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+    for (const auto &[key, fn] : leaves) header << cc << "void " << fn << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
     count.functions = leaves.size();
     return count;
 }
@@ -1050,7 +1056,7 @@ private:
         for (const auto &[a, id] : ids_[u]) dense[(a - base_) >> 2] = id;
         for (std::size_t k = 0; k < dense.size(); ++k) out_ << (k % 32 ? " " : "\n    ") << dense[k] << ",";
         out_ << "\n};\n\n";
-        out_ << "void " << unit_name(u) << "(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
+        out_ << unit_cc(options_) << "void " << unit_name(u) << "(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) {\n";
         if (relocatable_) out_ << "    [[maybe_unused]] const std::uint32_t B = c.base;\n";
         out_ << "dispatch_entry:\n    switch (entry) {\n";
         for (const auto &[a, id] : ids_[u]) out_ << "    case " << id << "u: goto " << label(a) << ";\n";
@@ -1905,7 +1911,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         split.preempt_exits += generator.split().preempt_exits;
         for (const UnitRow &r : rows) {
             unit_names.push_back(r.function);
-            header << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
+            header << unit_cc(options) << "void " << r.function << "(PS2_NE ps2::Cpu &c, std::uint32_t entry, std::uint32_t depth);\n";
             header << "extern const std::uint16_t " << r.table << "[];\n";
         }
         table << "const ps2::UnitInfo " << (t.relocatable || t.fixed_module ? t.prefix + "units" : "kUnits") << "[] = {\n";
@@ -1930,7 +1936,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
     }
     LeafCount leaves;
     if (options.hot_split && options.local_budget && options.leaf_lines)
-        leaves = leaf_functions(ps2::os::path(options.output), unit_names, options.leaf_lines, header);
+        leaves = leaf_functions(ps2::os::path(options.output), unit_names, options.leaf_lines, unit_cc(options), header);
     header << "}\n";
     if (module_count) table << "const ps2::ModuleInfo kModules[] = {\n" << modules.str() << "};\n\n";
     if (live) {
@@ -1940,7 +1946,7 @@ void generate(const std::vector<Translation> &translations, const CodegenOptions
         table << std::format("PS2_LIVE_EXPORT std::uint64_t ps2_ee_live_stamp() {{ return 0x{:016X}ull; }}\n\n", options.live_stamp);
         table << "PS2_LIVE_EXPORT const ps2::ModuleInfo *ps2_ee_live_init(const ps2::EeLiveHost *host, std::uint32_t *count) {\n"
                  "    *count = 0;\n"
-                 "    if (host->layout != (static_cast<std::uint64_t>(sizeof(ps2::Cpu)) | (static_cast<std::uint64_t>(sizeof(ps2::EeLiveHost)) << 32))) return nullptr;\n"
+                 "    if (host->layout != (static_cast<std::uint64_t>(sizeof(ps2::Cpu)) | (static_cast<std::uint64_t>(sizeof(ps2::EeLiveHost)) << 32) | (PS2_UNIT_CC_ID << 63))) return nullptr;\n"
                  "    ps2::g_ee_host = host;\n"
                  "    ps2::g_live_ram = host->ram;\n"
                  "    ps2::g_live_spr = host->spr;\n"

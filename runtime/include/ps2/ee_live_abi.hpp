@@ -17,7 +17,6 @@ namespace ps2 {
 
 // X(return type, name, (parameters), (arguments))
 #define PS2_EE_LIVE_FUNCTIONS(X)                                                                                                \
-    X(void, call, (PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth), (c, target, depth))                                     \
     X(void, bad_entry, (PS2_NE Cpu &c, std::uint32_t unit_base), (c, unit_base))                                                      \
     X(bool, preempt, (PS2_NE Cpu &c), (c))                                                                                            \
     X(void, syscall, (PS2_NE Cpu &c, std::uint32_t pc), (c, pc))                                                                      \
@@ -54,12 +53,13 @@ namespace ps2 {
     X(void, watch_span, (std::uint32_t a, std::uint32_t n, const char *via), (a, n, via))
 
 struct EeLiveHost {
-    std::uint64_t layout;            // sizeof(Cpu) and friends: a library built for another layout is refused
+    std::uint64_t layout;            // sizeof(Cpu), sizeof(EeLiveHost) and PS2_UNIT_CC_ID (bit 63): a library built for another layout is refused
     std::uint8_t *ram;               // g_ram and g_spr, which do not move
     std::uint8_t *spr;
     bool watch_on;                   // the write watch (memory.hpp), copied when the library is loaded
     std::uint32_t watch_base, watch_end;
-    void (*dispatch)(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);
+    void (PS2_UNIT_CC *dispatch)(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth);
+    void (PS2_UNIT_CC *call)(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth);
 #define X(R, name, params, args) R(*name) params;
     PS2_EE_LIVE_FUNCTIONS(X)
 #undef X
@@ -76,7 +76,8 @@ std::uint8_t *g_live_ram = nullptr;
 std::uint8_t *g_live_spr = nullptr;
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
-void dispatch(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::musttail]] return g_ee_host->dispatch(c, entry, depth); }
+PS2_UNIT_CC void dispatch(PS2_NE Cpu &c, std::uint32_t entry, std::uint32_t depth) { [[clang::musttail]] return g_ee_host->dispatch(c, entry, depth); }
+PS2_UNIT_CC void call(PS2_NE Cpu &c, std::uint32_t target, std::uint32_t depth) { return g_ee_host->call(c, target, depth); }
 #define X(R, name, params, args) \
     R name params { return g_ee_host->name args; }
 PS2_EE_LIVE_FUNCTIONS(X)

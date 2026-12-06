@@ -19,6 +19,19 @@
 #define PS2_NE
 #endif
 
+// PS2_UNIT_CC: the calling convention of the unit functions, of dispatch and of call (eerecomp --unit-cc puts it on the
+// unit functions). With PS2_PRESERVE_NONE (clang 19 or later, AArch64 and x86-64) such a function saves no register at
+// its entry. The caller keeps only the values that it needs after the call. All the code of one program must have the
+// same setting: PS2_UNIT_CC_ID is a part of the layout word of the code that is translated while the game runs
+// (ee_live_abi.hpp), thus a library with a different setting is refused.
+#if defined(PS2_PRESERVE_NONE)
+#define PS2_UNIT_CC __attribute__((preserve_none))
+#define PS2_UNIT_CC_ID 1ull
+#else
+#define PS2_UNIT_CC
+#define PS2_UNIT_CC_ID 0ull
+#endif
+
 // PS2_HOT_INLINE before a statement: Clang inlines each call of the statement (statement attribute always_inline,
 // Clang 16 and later). eerecomp --hot-inline puts it before the VU0 macro operations and the FPU operations of a hot
 // unit function. Then the PGO estimate of the block frequencies does not decide the inlining of these operations.
