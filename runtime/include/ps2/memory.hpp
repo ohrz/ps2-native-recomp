@@ -224,12 +224,24 @@ inline std::uint8_t hld8(const std::uint8_t *p) { return *p; }
 inline std::uint16_t hld16(const std::uint8_t *p) { return load<std::uint16_t>(p); }
 inline std::uint32_t hld32(const std::uint8_t *p) { return load<std::uint32_t>(p); }
 inline std::uint64_t hld64(const std::uint8_t *p) { return load<std::uint64_t>(p); }
+#if defined(__aarch64__) && defined(__clang__)
+// A 16-byte memcpy stays a call of llvm.memcpy until the back end: the register then goes through the Cpu struct (a store and a
+// load at once) before the next MMI operation reads it. A load of a vector type is a value that the next operation takes in a
+// register (with the vector forms of mmi.hpp).
+using U8x16Unaligned = std::uint8_t __attribute__((vector_size(16), aligned(1), may_alias));
+inline void hld128(const std::uint8_t *p, Reg128 &out) { out.ub16 = *reinterpret_cast<const U8x16Unaligned *>(p); }
+#else
 inline void hld128(const std::uint8_t *p, Reg128 &out) { std::memcpy(&out, p, 16); }
+#endif
 inline void hst8(std::uint8_t *p, std::uint8_t v) { *p = v; }
 inline void hst16(std::uint8_t *p, std::uint16_t v) { store(p, v); }
 inline void hst32(std::uint8_t *p, std::uint32_t v) { store(p, v); }
 inline void hst64(std::uint8_t *p, std::uint64_t v) { store(p, v); }
+#if defined(__aarch64__) && defined(__clang__)
+inline void hst128(std::uint8_t *p, const Reg128 &v) { *reinterpret_cast<U8x16Unaligned *>(p) = v.ub16; }
+#else
 inline void hst128(std::uint8_t *p, const Reg128 &v) { std::memcpy(p, &v, 16); }
+#endif
 inline void hlwl(Reg128 &rt, HotAddr h) { lwl_mem(rt, h.a, load<std::uint32_t>(h.p)); }
 inline void hlwr(Reg128 &rt, HotAddr h) { lwr_mem(rt, h.a, load<std::uint32_t>(h.p)); }
 inline void hldl(Reg128 &rt, HotAddr h) { ldl_mem(rt, h.a, load<std::uint64_t>(h.p)); }

@@ -38,12 +38,6 @@ inline T sat_sub(T a, T b) {
         d = r; \
     }
 
-PS2_LANES(paddw, w, 4, s.w[i] + t.w[i])
-PS2_LANES(psubw, w, 4, s.w[i] - t.w[i])
-PS2_LANES(paddh, h, 8, static_cast<std::uint16_t>(s.h[i] + t.h[i]))
-PS2_LANES(psubh, h, 8, static_cast<std::uint16_t>(s.h[i] - t.h[i]))
-PS2_LANES(paddb, b, 16, static_cast<std::uint8_t>(s.b[i] + t.b[i]))
-PS2_LANES(psubb, b, 16, static_cast<std::uint8_t>(s.b[i] - t.b[i]))
 PS2_LANES(paddsw, sw, 4, sat_add(s.sw[i], t.sw[i]))
 PS2_LANES(psubsw, sw, 4, sat_sub(s.sw[i], t.sw[i]))
 PS2_LANES(paddsh, sh, 8, sat_add(s.sh[i], t.sh[i]))
@@ -56,6 +50,47 @@ PS2_LANES(padduh, h, 8, sat_add(s.h[i], t.h[i]))
 PS2_LANES(psubuh, h, 8, sat_sub(s.h[i], t.h[i]))
 PS2_LANES(paddub, b, 16, sat_add(s.b[i], t.b[i]))
 PS2_LANES(psubub, b, 16, sat_sub(s.b[i], t.b[i]))
+PS2_LANES(padsbh, h, 8, static_cast<std::uint16_t>(i < 4 ? s.h[i] - t.h[i] : s.h[i] + t.h[i]))
+// The plain operations as operations of vector types on AArch64 (the same lanes as the loops below, test ps2mmitest). With the
+// vector load of hld128 (memory.hpp) the registers stay in NEON registers between the operations of a block: the loops of
+// a lane field read the register again from the Cpu struct after its store.
+#if defined(__aarch64__) && defined(__clang__)
+#define PS2_VEC(name, expr) \
+    inline void name(PS2_NE Reg128 &d, PS2_NE const Reg128 &s, PS2_NE const Reg128 &t) { \
+        Reg128 r; \
+        expr; \
+        d = r; \
+    }
+PS2_VEC(paddw, r.uw4 = s.uw4 + t.uw4)
+PS2_VEC(psubw, r.uw4 = s.uw4 - t.uw4)
+PS2_VEC(paddh, r.uh8 = s.uh8 + t.uh8)
+PS2_VEC(psubh, r.uh8 = s.uh8 - t.uh8)
+PS2_VEC(paddb, r.ub16 = s.ub16 + t.ub16)
+PS2_VEC(psubb, r.ub16 = s.ub16 - t.ub16)
+PS2_VEC(pcgtw, r.sw4 = s.sw4 > t.sw4)
+PS2_VEC(pcgth, r.sh8 = s.sh8 > t.sh8)
+PS2_VEC(pcgtb, r.sb16 = s.sb16 > t.sb16)
+PS2_VEC(pceqw, r.sw4 = s.uw4 == t.uw4)
+PS2_VEC(pceqh, r.sh8 = s.uh8 == t.uh8)
+PS2_VEC(pceqb, r.sb16 = s.ub16 == t.ub16)
+PS2_VEC(pmaxw, r.sw4 = s.sw4 > t.sw4 ? s.sw4 : t.sw4)
+PS2_VEC(pminw, r.sw4 = s.sw4 < t.sw4 ? s.sw4 : t.sw4)
+PS2_VEC(pmaxh, r.sh8 = s.sh8 > t.sh8 ? s.sh8 : t.sh8)
+PS2_VEC(pminh, r.sh8 = s.sh8 < t.sh8 ? s.sh8 : t.sh8)
+PS2_VEC(pand, r.ud2 = s.ud2 & t.ud2)
+PS2_VEC(por, r.ud2 = s.ud2 | t.ud2)
+PS2_VEC(pxor, r.ud2 = s.ud2 ^ t.ud2)
+PS2_VEC(pnor, r.ud2 = ~(s.ud2 | t.ud2))
+PS2_VEC(pcpyld, r.ud2 = __builtin_shufflevector(t.ud2, s.ud2, 0, 2))
+PS2_VEC(pcpyud, r.ud2 = __builtin_shufflevector(s.ud2, t.ud2, 1, 3))
+#undef PS2_VEC
+#else
+PS2_LANES(paddw, w, 4, s.w[i] + t.w[i])
+PS2_LANES(psubw, w, 4, s.w[i] - t.w[i])
+PS2_LANES(paddh, h, 8, static_cast<std::uint16_t>(s.h[i] + t.h[i]))
+PS2_LANES(psubh, h, 8, static_cast<std::uint16_t>(s.h[i] - t.h[i]))
+PS2_LANES(paddb, b, 16, static_cast<std::uint8_t>(s.b[i] + t.b[i]))
+PS2_LANES(psubb, b, 16, static_cast<std::uint8_t>(s.b[i] - t.b[i]))
 PS2_LANES(pcgtw, w, 4, s.sw[i] > t.sw[i] ? 0xFFFFFFFFu : 0u)
 PS2_LANES(pcgth, h, 8, static_cast<std::uint16_t>(s.sh[i] > t.sh[i] ? 0xFFFFu : 0u))
 PS2_LANES(pcgtb, b, 16, static_cast<std::uint8_t>(s.sb[i] > t.sb[i] ? 0xFFu : 0u))
@@ -66,13 +101,13 @@ PS2_LANES(pmaxw, sw, 4, s.sw[i] > t.sw[i] ? s.sw[i] : t.sw[i])
 PS2_LANES(pminw, sw, 4, s.sw[i] < t.sw[i] ? s.sw[i] : t.sw[i])
 PS2_LANES(pmaxh, sh, 8, s.sh[i] > t.sh[i] ? s.sh[i] : t.sh[i])
 PS2_LANES(pminh, sh, 8, s.sh[i] < t.sh[i] ? s.sh[i] : t.sh[i])
-PS2_LANES(padsbh, h, 8, static_cast<std::uint16_t>(i < 4 ? s.h[i] - t.h[i] : s.h[i] + t.h[i]))
 PS2_LANES(pand, d, 2, s.d[i] & t.d[i])
 PS2_LANES(por, d, 2, s.d[i] | t.d[i])
 PS2_LANES(pxor, d, 2, s.d[i] ^ t.d[i])
 PS2_LANES(pnor, d, 2, ~(s.d[i] | t.d[i]))
 PS2_LANES(pcpyld, d, 2, i ? s.d[0] : t.d[0])
 PS2_LANES(pcpyud, d, 2, i ? t.d[1] : s.d[1])
+#endif
 
 // The interleave and pack operations. The plain lane loops become a byte loop (PPACB, PPACH, PINTEH) or an interleaved store (ST2
 // for PEXTLB) on AArch64: the next load of the full register then waits for the store. A shuffle of two vectors gives one ZIP, UZP
@@ -84,12 +119,10 @@ using V8h = std::uint16_t __attribute__((vector_size(16)));
 using V4w = std::uint32_t __attribute__((vector_size(16)));
 #define PS2_SHUF(name, V, ...) \
     inline void name(PS2_NE Reg128 &d, PS2_NE const Reg128 &s, PS2_NE const Reg128 &t) { \
-        V vs, vt; \
-        std::memcpy(&vs, &s, 16); \
-        std::memcpy(&vt, &t, 16); \
+        const V vs = (V)s.ub16, vt = (V)t.ub16; \
         V r = __builtin_shufflevector(vt, vs, __VA_ARGS__); \
         __asm__("" : "+w"(r)); /* keeps the ZIP in a register: else LLVM makes ZIP1 and the store one ST2 */ \
-        std::memcpy(&d, &r, 16); \
+        d.ub16 = (V16b)r; \
     }
 // Lanes 0 to n-1 are t, lanes n to 2n-1 are s
 PS2_SHUF(pextlw, V4w, 0, 4, 1, 5)
@@ -143,12 +176,21 @@ PS2_UNARY(ppac5, w, 4, ((t.w[i] >> 3) & 0x1Fu) | (((t.w[i] >> 11) & 0x1Fu) << 5)
 
 #undef PS2_UNARY
 
+#if defined(__aarch64__) && defined(__clang__)
+inline void psllh(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { Reg128 r; r.uh8 = t.uh8 << static_cast<std::uint16_t>(sa & 15); d = r; }
+inline void psrlh(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { Reg128 r; r.uh8 = t.uh8 >> static_cast<std::uint16_t>(sa & 15); d = r; }
+inline void psrah(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { Reg128 r; r.sh8 = t.sh8 >> static_cast<std::int16_t>(sa & 15); d = r; }
+inline void psllw(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { Reg128 r; r.uw4 = t.uw4 << (sa & 31); d = r; }
+inline void psrlw(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { Reg128 r; r.uw4 = t.uw4 >> (sa & 31); d = r; }
+inline void psraw(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { Reg128 r; r.sw4 = t.sw4 >> static_cast<std::int32_t>(sa & 31); d = r; }
+#else
 inline void psllh(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { for (int i = 0; i < 8; ++i) d.h[i] = static_cast<std::uint16_t>(t.h[i] << (sa & 15)); }
 inline void psrlh(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { for (int i = 0; i < 8; ++i) d.h[i] = static_cast<std::uint16_t>(t.h[i] >> (sa & 15)); }
 inline void psrah(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { for (int i = 0; i < 8; ++i) d.sh[i] = static_cast<std::int16_t>(t.sh[i] >> (sa & 15)); }
 inline void psllw(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { for (int i = 0; i < 4; ++i) d.w[i] = t.w[i] << (sa & 31); }
 inline void psrlw(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { for (int i = 0; i < 4; ++i) d.w[i] = t.w[i] >> (sa & 31); }
 inline void psraw(PS2_NE Reg128 &d, PS2_NE const Reg128 &t, unsigned sa) { for (int i = 0; i < 4; ++i) d.sw[i] = t.sw[i] >> (sa & 31); }
+#endif
 
 inline void psllvw(PS2_NE Reg128 &d, PS2_NE const Reg128 &s, PS2_NE const Reg128 &t) {
     const std::int64_t a = static_cast<std::int32_t>(t.w[0] << (s.w[0] & 31)), b = static_cast<std::int32_t>(t.w[2] << (s.w[2] & 31));
