@@ -1,4 +1,4 @@
-// Test of PS2_IOP_PROTECT (runtime/src/iop/cpu.cpp, ps2/iop_aot.hpp): the pages with compiled blocks are read-only after
+// Test of the IOP code protection (runtime/src/iop/cpu.cpp, ps2/iop_aot.hpp, off with PS2_IOP_PROTECT=0): the pages with compiled blocks are read-only after
 // protect_code. A block with an even epoch of its page skips its code check. A host write into the page (a memcpy, as SIF
 // and the EE side do it) stops at the fault, the handler makes the page writable and the epoch odd. Then the block checks
 // its code again and gives kStale for the changed word. After the n-th write the page stays writable for 2^n - 1
@@ -42,7 +42,7 @@ void expect(bool ok, const char *what) {
 }
 
 int main() {
-    setenv("PS2_IOP_PROTECT", "1", 1);
+    unsetenv("PS2_IOP_PROTECT");  // the default: on
     // the crash handler from before (host/main.cpp has one): the protection must chain to it
     std::signal(SIGSEGV, [](int) { _exit(fails ? 1 : 0); });
     if (sysconf(_SC_PAGESIZE) != 4096) {

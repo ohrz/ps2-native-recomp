@@ -43,12 +43,13 @@ struct Exec {
 enum : int { kDone = 0, kStop = 1, kStale = 2 };
 using BlockFn = int (*)(Regs &, Exec &);
 
-// The code check of a block costs loads of the IOP memory at each run. With PS2_IOP_PROTECT=1 the runtime makes the 4 KiB
+// The code check of a block costs loads of the IOP memory at each run. The runtime makes the 4 KiB
 // pages with compiled blocks read-only at each vblank start (protect_code in runtime/src/iop/cpu.cpp). A write into such a
 // page, from any place (IOP store, DMA, SIF, the EE side, another thread), stops at the fault: the handler makes the
 // page writable and its epoch odd. Thus an even epoch tells that the page did not change since the last check of the block:
-// a block in one page checks its code only when the epoch of its page is not the one of its last good check. Without
-// PS2_IOP_PROTECT each epoch stays odd and each block checks its code at each run.
+// a block in one page checks its code only when the epoch of its page is not the one of its last good check. This is on by
+// default where the host has 4 KiB pages and mprotect. With PS2_IOP_PROTECT=0 (or without these) each epoch stays odd and
+// each block checks its code at each run.
 extern std::uint32_t g_code_epoch[];
 inline constexpr std::uint32_t kUnseen = 0xFFFFFFFEu;  // never an epoch: the first run of a block checks its code
 inline std::uint32_t code_epoch(std::uint32_t page) { return __atomic_load_n(&g_code_epoch[page], __ATOMIC_RELAXED); }
@@ -72,7 +73,7 @@ inline std::uint32_t code32(const std::uint8_t *p) {
 }
 
 void register_blocks(const Block *blocks, std::uint32_t count);
-// PS2_IOP_PROTECT=1: makes the changed pages with compiled blocks read-only again (iop::vblank calls it at the start).
+// Makes the changed pages with compiled blocks read-only again (iop::vblank calls it at the start). Off with PS2_IOP_PROTECT=0.
 void protect_code();
 bool switch_pending();
 // PS2_IOP_DUMP: write the IOP memory and the counts of the block entries (host/main.cpp calls it before the exit).

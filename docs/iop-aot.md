@@ -15,6 +15,18 @@ The IOP interpreter (`runtime/src/iop/cpu.cpp`) needs about 40 host cycles for e
 
 Thus a block executes the same instructions with the same budget as the interpreter. The IOP timing and the state of the machine do not change.
 
+## Code protection
+
+The comparison of rule 3 costs loads of the IOP memory at each run of a block. On a host with 4 KiB pages and `mprotect` (Linux, macOS) the runtime makes it rare:
+
+- At each vblank start the runtime makes the pages with compiled blocks read-only (`aot::protect_code` in `runtime/src/iop/cpu.cpp`).
+- A write into such a page, from any place (an IOP store, DMA, SIF, the EE side, another thread), stops at a fault. The handler makes the epoch of the page odd and makes the page writable. Then the write continues.
+- A block that is in one page compares its words only when the epoch of its page is not the epoch of its last good comparison. With an odd epoch it compares at each run.
+- A page that is written again after its protection stays writable for 2^n - 1 vblanks after the n-th write (n is a maximum of 10). Each such write costs a signal and two `mprotect` calls.
+- A fault outside these pages goes to the signal handler that was there before.
+
+`PS2_IOP_PROTECT=0` disables the protection. A program with a PGO profile of a run with the protection is slower without it.
+
 ## Procedure
 
 1. Run the game to the part that you want to make faster. Set `PS2_IOP_DUMP=<file>`. The run uses only the interpreter. At the exit, it writes the IOP memory and the counts of the block entries.
@@ -31,4 +43,5 @@ The file `iop_blocks.cpp` contains code of the game. Do not put it into the repo
 ## Tests
 
 - `python3 scripts/test_iop_aot.py <libps2runtime.a>` makes random IOP programs and compiles a block at each word. Each trial runs the program from the same start state with the interpreter and with the blocks. The trials use small budgets, stores with a watch range (`g_watch_hi`, the slow path), loads from the scratchpad, a pending thread switch and a changed word of the code (a stale block). The test compares the registers, `pc`, `npc`, the budget and the memory. The runtime library must not contain WebGPU, for example a build with `-DPS2_WGPU_DIR=/nonexistent`.
+- `tests/iop_protect.cpp` (build it with the same runtime library) examines the epochs, the fault of a host write, `kStale` after the write, the back-off of a page that is written again, and the signal handler from before.
 - A game run with and without `PS2_IOP_AOT_OFF=1` and `--save-state <frame>:<file>` gives two states. The two files must be equal.

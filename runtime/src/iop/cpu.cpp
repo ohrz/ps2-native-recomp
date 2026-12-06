@@ -17,7 +17,7 @@
 
 namespace ps2::iop {
 
-// page aligned: PS2_IOP_PROTECT makes pages of it read-only (aot::protect_code)
+// page aligned: the code protection makes pages of it read-only (aot::protect_code, off with PS2_IOP_PROTECT=0)
 alignas(4096) std::uint8_t g_ram[kRamSize + 16];
 Cpu g_cpu;
 
@@ -180,7 +180,7 @@ void register_blocks(const Block *blocks, std::uint32_t count) {
     if (std::getenv("PS2_IOP_AOT_OFF")) g_block_table.clear();
 #if PS2_IOP_PROTECT_OK
     const char *protect = std::getenv("PS2_IOP_PROTECT");
-    g_protect = protect && protect[0] == '1' && !g_block_table.empty() && sysconf(_SC_PAGESIZE) == static_cast<long>(kPage);
+    g_protect = !(protect && protect[0] == '0') && !g_block_table.empty() && sysconf(_SC_PAGESIZE) == static_cast<long>(kPage);
     if (g_protect)
         for (std::uint32_t k = 0; k < count; ++k) {
             const std::uint32_t first = (blocks[k].pc & 0x1FFFFFFFu) & (kRamSize - 1), last = first + blocks[k].len * 4u - 1u;
