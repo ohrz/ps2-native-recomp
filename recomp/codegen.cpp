@@ -72,6 +72,13 @@ void write_if_changed(const fs::path &path, const std::string &text) {
 // pass finds lines with two or more macro instructions and only integer lines between them. The group sets the mode one
 // time (vu::fpcr_on, vu::fpcr_off) and calls the operations without the switch (suffix _rz). The memory lines change to
 // ld128_rz and st128_rz, which give the old FPCR to the slow path. A label, a branch or a call ends a group.
+// long (CodegenOptions::long_groups, eerecomp --long-groups): more integer lines stay in a group (kind Mid). Reason: a
+// group that ends at such a line and a group after it set the mode two times, and one MSR pair costs about 10 ns on
+// the A53 (KNOWLEDGE K309 of fpga-recomp). Mid lines: copies and constants of the FPU registers, the EE FPU operations
+// that use only integer arithmetic (fp::ee add, sub, mul, div, madd, msub, fp::max, fp::min, fp::cvt_w_s), the MMI
+// operations with only GPR operands and the guest accesses of 8 to 64 bits. The mode changes only the float operations
+// of the host, thus these lines give the same result. An access changes to PS2_HOT_RZ or PS2_HOT_ST_RZ, which set the
+// old FPCR before they leave. A Mid line ends a deferred segment as a memory line does, thus a redo does not run it again.
 //
 // defer (CodegenOptions::defer_high, eerecomp --defer-high): each _rz operation checks its result for a high exponent
 // (254 or 255) and has a branch to the exact form. The check moves a vector value to an integer register, and the A53
@@ -80,7 +87,7 @@ void write_if_changed(const fs::path &path, const std::string &text) {
 // each register that it writes. At its end vu::redo checks ps2_hi (and the flags) one time. If it is true, the segment
 // sets the copies again and runs again with the _rz forms. A segment has no memory access, no call and no branch,
 // thus it can run two times.
-std::string group_macro_ops(const std::string &text, bool defer) {
+std::string group_macro_ops(const std::string &text, bool defer, bool long_groups = false) {
     static const std::regex op(R"(^    vu::(add|addbc|sub|subbc|mul|mulbc|madd|maddbc|msub|msubbc|adda|addabc|suba|subabc|mula|mulabc|madda|maddabc|msuba|msubabc|opmula|opmsub)\(c\.vu0, (.*)$)");
     static const std::regex mem(R"(^    (ld128|st128)\((.*)$)");
     // an access of a hot function (split_hot_slow): it has no slow path, only its guard changes
@@ -88,6 +95,19 @@ std::string group_macro_ops(const std::string &text, bool defer) {
     static const std::regex plain(
         R"(^    (c\.vu0\.vf\[\d+\] = c\.r\[\d+\];|c\.r\[\d+\] = c\.vu0\.vf\[\d+\];|vu::move\(c\.vu0, \d+u, \d+u, \d+u\);|)"
         R"(c\.r\[\d+\]\.s?d\[0\] = [^;(]*;|c\.r\[\d+\]\.sd\[0\] = static_cast<std::int\d+_t>\(0x[0-9A-F]+u\);|set32\(c\.r\[\d+\], [^;(]*\);)$)");
+    // the Mid lines of long_groups (see above)
+    static const std::regex fmid(
+        R"(^    (c\.f\[\d+\]|c\.facc) = (c\.r\[\d+\]\.w\[0\]|c\.f\[\d+\]|c\.f\[\d+\] \^ fp::kSign|c\.f\[\d+\] & fp::kAbs|\d+u|0x[0-9A-F]+u|)"
+        R"(fp::ee::(add|sub|mul|div|madd|msub)\(c\.fcr31(, (c\.f\[\d+\]|c\.facc))+\)|fp::(max|min)\(c\.f\[\d+\], c\.f\[\d+\]\)|fp::cvt_w_s\(c\.f\[\d+\]\));$)");
+    static const std::regex gmid(R"(^    (set32\(c\.r\[\d+\], c\.f\[\d+\]\);|mmi::\w+\(c\.r\[\d+\](, c\.r\[\d+\])*\);)$)");
+    static const std::regex amid(
+        R"(^    (c\.(r\[\d+\]\.s?d\[0\]|f\[\d+\]) = (static_cast<std::int(8|16|32)_t>\()?hld(8|16|32|64)\(PS2_HOT\(|)"
+        R"(set32\(c\.r\[\d+\], hld32\(PS2_HOT\(|hst(8|16|32|64)\(PS2_HOT_ST\().*\);$)");
+    const auto mid_access = [&](const std::string &l) {
+        if (!std::regex_match(l, amid)) return false;
+        const std::size_t first = l.find("PS2_HOT");
+        return l.find("PS2_HOT", first + 1) == std::string::npos && l.find("(c,") == std::string::npos && l.find("(c)") == std::string::npos;
+    };
     std::vector<std::string> lines;
     for (std::size_t a = 0; a < text.size();) {
         std::size_t b = text.find('\n', a);
@@ -95,13 +115,14 @@ std::string group_macro_ops(const std::string &text, bool defer) {
         lines.push_back(text.substr(a, b - a));
         a = b + 1;
     }
-    enum Kind { Other, Op, Mem, Plain, HotMem };
+    enum Kind { Other, Op, Mem, Plain, HotMem, Mid };
     std::vector<Kind> kind(lines.size(), Other);
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (std::regex_match(lines[i], op)) kind[i] = Op;
         else if (std::regex_match(lines[i], mem)) kind[i] = Mem;
         else if (std::regex_match(lines[i], hmem)) kind[i] = HotMem;
         else if (std::regex_match(lines[i], plain)) kind[i] = Plain;
+        else if (long_groups && (std::regex_match(lines[i], fmid) || std::regex_match(lines[i], gmid) || mid_access(lines[i]))) kind[i] = Mid;
     }
     // The register that a line of a segment writes (for the copy of a deferred segment)
     static const std::regex acc_op(R"(^    vu::(adda|addabc|suba|subabc|mula|mulabc|madda|maddabc|msuba|msubabc|opmula)\(c\.vu0, )");
@@ -171,12 +192,18 @@ std::string group_macro_ops(const std::string &text, bool defer) {
         out += "    { const std::uint64_t fpcr_old = vu::fpcr_on();\n";
         std::size_t from = i;
         for (std::size_t j = i; j <= last; ++j) {
-            if (kind[j] != Mem && kind[j] != HotMem) continue;
+            if (kind[j] != Mem && kind[j] != HotMem && kind[j] != Mid) continue;
             segment(from, j);
             from = j + 1;
             if (kind[j] == Mem && std::regex_match(lines[j], m, mem)) out += std::format("    vu::{}_rz(fpcr_old, {}\n", m[1].str(), m[2].str());
             else if (kind[j] == HotMem && std::regex_match(lines[j], m, hmem)) out += std::format("    {}(PS2_HOT{}_RZ({}\n", m[1].str(), m[2].str(), m[3].str());
-            else out += lines[j] + '\n';
+            else if (kind[j] == Mid && lines[j].find("PS2_HOT_ST(") != std::string::npos) {
+                std::string l = lines[j];
+                out += l.replace(l.find("PS2_HOT_ST("), 11, "PS2_HOT_ST_RZ(") + '\n';
+            } else if (kind[j] == Mid && lines[j].find("PS2_HOT(") != std::string::npos) {
+                std::string l = lines[j];
+                out += l.replace(l.find("PS2_HOT("), 8, "PS2_HOT_RZ(") + '\n';
+            } else out += lines[j] + '\n';
         }
         segment(from, last + 1);
         out += "    vu::fpcr_off(fpcr_old); }\n";
@@ -659,7 +686,7 @@ std::string split_hot_slow(const std::string &text, const std::string &fn, Split
     if (number == 0) return fail();
 
     // the macro groups of the hot function: the guard of an access in a group sets the old FPCR before it leaves
-    hot = group_macro_ops(hot, options.defer_high);
+    hot = group_macro_ops(hot, options.defer_high, options.long_groups);
     std::set<int> bases;
     if (groups) hot = group_guards(hot, count, options.group_base, bases);
     if (options.hot_inline_all || !options.hot_inline.empty()) hot = hot_inline(hot, options.hot_inline, options.hot_inline_all, count.inlined);

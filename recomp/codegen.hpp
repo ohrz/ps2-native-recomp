@@ -53,6 +53,9 @@ struct CodegenOptions {
     // The preemption check of a back edge in a hot function leaves the hot function (eerecomp --preempt-exit, see
     // preempt_exits in codegen.cpp). Needs hot_split.
     bool preempt_exit = false;
+    // More integer lines stay in a group of VU0 macro operations, which sets the FPCR mode one time (eerecomp --long-groups,
+    // see group_macro_ops in codegen.cpp). Needs hot_split.
+    bool long_groups = false;
 };
 
 struct Translation {
